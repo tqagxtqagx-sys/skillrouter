@@ -1,15 +1,31 @@
 # SkillRouter
 
 [![CI](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml)
+[![Release](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/release.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **Keep large Agent Skill libraries out of recurring prompt context. Retrieve only the skill and lines a task actually needs.**
 
-SkillRouter pairs two lightweight components:
-1. **`skillrouter` (Go stdio MCP server):** Local, sub-millisecond Progressive Disclosure retrieval (`search_skills` → `read_skill` → bounded `read_resource`) with Unicode/Arabic support, calibrated abstention, and live auto-reload.
-2. **`skillctl` (Python stdlib CLI):** Zero-dependency library lifecycle manager with `init`, safe `migrate` (`.tar.gz` archiving, conflict protection, `.system` exclusion), `add`, `update`, `remove`, off-tree snapshots, and `doctor --strict`.
+SkillRouter pairs a **prebuilt sub-millisecond Go MCP server (`skillrouter`)** with a **zero-dependency Python stdlib CLI (`skillctl`)** for safe migration, lockfile tracking, and strict health checks across **Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, Copilot, and Pi**.
 
-Works with **Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, Copilot, Pi**, and any MCP-capable agent harness.
+---
+
+## Quick Start: Let Your AI Install It (30 Seconds)
+
+**No Go compiler required.** Copy and paste this single prompt into **Claude Code, Codex, Cursor, Gemini CLI**, or any coding agent:
+
+```text
+Clone https://github.com/tqagxtqagx-sys/skillrouter.git, read SKILL.md in its root, and set up SkillRouter for me: install the prebuilt SHA-256-verified binary via ./install.sh (no Go required), initialize ~/SkillLibrary, run `skillctl migrate --dry-run` and show me the report before running `--apply`, back up my MCP config before wiring skillrouter, and verify with `skillctl doctor --strict`.
+```
+
+Prefer terminal commands? Run it yourself in 4 lines (requires only **Python 3.10+** for `skillctl`):
+
+```bash
+git clone https://github.com/tqagxtqagx-sys/skillrouter.git && cd skillrouter
+./install.sh                                                       # Downloads prebuilt binary + verifies SHA-256
+python3 tools/skillctl.py init --library "$HOME/SkillLibrary"
+python3 tools/skillctl.py --root "$HOME/SkillLibrary" migrate --dry-run
+```
 
 ---
 
@@ -53,6 +69,7 @@ Each figure below is scoped to its specific operation rather than a blanket clai
 
 ## Key Features
 
+- **Prebuilt static binaries (`CGO_ENABLED=0`):** Ready-to-run releases for macOS (`arm64`, `amd64`), Linux (`amd64`, `arm64`), and Windows (`amd64`) with SHA-256 checksum verification via [`install.sh`](install.sh).
 - **Zero-API local search by default:** BM25F scoring with Unicode & Arabic normalization/phrase mapping, calibrated confidence, abstention gate on vague/off-topic queries, and multi-skill diversity reranking.
 - **Optional hybrid semantic retrieval:** Plug in any OpenAI-compatible embeddings endpoint (`Ollama`, `vLLM`, hosted APIs) via environment variables—no provider SDK lock-in and automatic lexical fallback.
 - **Safe smart migration (`skillctl migrate`):**
@@ -64,49 +81,29 @@ Each figure below is scoped to its specific operation rather than a blanket clai
 
 ---
 
-## Installation
-
-### Option A: Let Your AI Agent Install It Automatically (Recommended)
-
-This repository includes a root [`SKILL.md`](SKILL.md) installer guide. Give your AI coding agent (Claude Code, Codex, Cursor, Gemini, Antigravity, etc.) the cloned repository and tell it:
-
-> Read `SKILL.md` in this repository and follow every step to install SkillRouter, preview `migrate --dry-run` before applying, build the binary, back up and wire my MCP config, and verify with `skillctl doctor --strict`.
-
-The agent will initialize `~/SkillLibrary`, show you the read-only migration report first, wait for your confirmation, build `skillrouter`, back up your MCP config before editing, and verify everything strictly.
-
-### Option B: Manual Installation
-
-Requires **Go 1.25+** and **Python 3.10+** (stdlib only, no `pip install`).
+## Manual Setup & MCP Configuration
 
 ```bash
-# 1. Clone and build the MCP server
-git clone https://github.com/tqagxtqagx-sys/skillrouter.git
-cd skillrouter
-mkdir -p "$HOME/.local/bin"
-go build -o "$HOME/.local/bin/skillrouter" ./cmd/skillrouter
+# 1. Install prebuilt skillrouter binary into ~/.local/bin/skillrouter (falls back to go build only if needed)
+./install.sh
 
-# 2. Initialize a clean centralized SkillLibrary (defaults to ~/SkillLibrary)
+# 2. Initialize centralized SkillLibrary (defaults to ~/SkillLibrary)
 python3 tools/skillctl.py init --library "$HOME/SkillLibrary"
 
-# 3. Preview migration from existing native folders (~/.claude/skills, ~/.codex/skills, etc.)
+# 3. Preview migration first (read-only), then apply safely
 python3 tools/skillctl.py --root "$HOME/SkillLibrary" migrate --dry-run
-
-# 4. Apply migration safely (add --prune-migrated to also archive & clean legacy copies of unique skills)
 python3 tools/skillctl.py --root "$HOME/SkillLibrary" migrate --apply --on-conflict skip
 
-# 5. Verify library health strictly
+# 4. Back up your MCP config before editing, then verify library health
+python3 tools/skillctl.py backup-config /path/to/your-mcp-config.json
 python3 tools/skillctl.py --root "$HOME/SkillLibrary" doctor --strict
 ```
 
-#### Wire into your MCP client
+*(Need to build from source instead? Pass `./install.sh --from-source` or run `CGO_ENABLED=0 go build -o "$HOME/.local/bin/skillrouter" ./cmd/skillrouter` with Go 1.25+.)*
 
-Back up your existing agent config first:
+### Wire into your MCP client
 
-```bash
-python3 tools/skillctl.py backup-config /path/to/your-mcp-config.json
-```
-
-Then add `skillrouter` as a stdio MCP server:
+**JSON MCP config (Claude Code / Cursor / Gemini / generic MCP clients):**
 
 ```json
 {
@@ -122,7 +119,7 @@ Then add `skillrouter` as a stdio MCP server:
 }
 ```
 
-Or for TOML clients such as Codex (`~/.codex/config.toml`):
+**TOML MCP config (Codex `~/.codex/config.toml`):**
 
 ```toml
 [mcp_servers.skillrouter]
@@ -139,11 +136,11 @@ You can also pass multiple roots (`--skills-dir ~/skills/team --skills-dir ~/Ski
 The repository includes two lightweight sample skills in [`examples/`](examples/) (`api-design` and `code-review`):
 
 ```bash
-go build -o /tmp/skillrouter ./cmd/skillrouter
-/tmp/skillrouter --skills-dir ./examples
+./install.sh
+"$HOME/.local/bin/skillrouter" --skills-dir ./examples
 ```
 
-Or install them into a test library:
+Or install them into a demo library:
 
 ```bash
 python3 tools/skillctl.py init --library /tmp/demo-skills
@@ -202,9 +199,9 @@ If the endpoint becomes unavailable, SkillRouter degrades gracefully to local le
 ## Security Model & Testing
 
 - **Read-only runtime:** `skillrouter` treats skills as data, never executes scripts, ignores symlinked skill/resource files, re-verifies path containment on every read, and enforces file/response size caps.
-- **No blind deletion:** `skillctl` takes off-tree backup snapshots before mutations and writes verified `.tar.gz` archives before removing identical duplicates.
+- **Verified prebuilt releases & no blind deletion:** `install.sh` enforces SHA-256 verification against `checksums.txt` before installing; `skillctl` takes off-tree snapshots before mutations and writes verified `.tar.gz` archives before removing identical duplicates.
 
-Run the full test suite:
+Run the test suite (Go 1.25+ for engine development tests; Python 3.10+ for CLI tests):
 
 ```bash
 go test -race ./...
@@ -216,7 +213,7 @@ Run the retrieval evaluation benchmarks (`eval/` and `benchmarks/`):
 
 ```bash
 go run ./cmd/skillrouter-eval --skills-dir /path/to/skills --corpus eval/corpus.jsonl
-python3 benchmarks/run_eval.py --binary /path/to/skillrouter --skills-dir /path/to/skills --suite benchmarks/dev_24.jsonl
+python3 benchmarks/run_eval.py --binary "$HOME/.local/bin/skillrouter" --skills-dir /path/to/skills --suite benchmarks/dev_24.jsonl
 ```
 
 ---

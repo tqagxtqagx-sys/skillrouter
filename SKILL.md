@@ -1,6 +1,6 @@
 ---
 name: install-skillrouter
-description: Install and configure SkillRouter MCP server and a centralized SkillLibrary safely. Use when asked to set up SkillRouter, migrate scattered native agent skills into one central library, reduce skill prompt token overhead, build the skillrouter binary, wire agent MCP configs with backup, and verify health with skillctl doctor --strict.
+description: Install and configure SkillRouter MCP server and a centralized SkillLibrary safely without requiring Go. Use when asked to set up SkillRouter, install the prebuilt binary via install.sh, migrate scattered native agent skills into one central library, back up and wire agent MCP configs, and verify health with skillctl doctor --strict.
 ---
 
 # SkillRouter Automated Setup & Safe Migration
@@ -9,29 +9,49 @@ Follow this exact sequence whenever a user asks you to install SkillRouter from 
 
 ## Safety Rules (Non-Negotiable)
 
-1. **Never delete files blindly.** Always run `migrate --dry-run` first and present the full report to the user before running `--apply`.
-2. **Never touch `.system` or built-in harness directories.** `skillctl migrate` excludes `.system`, `_system`, `builtin`, `builtins`, and dot-directories automatically; never bypass this.
-3. **Never auto-resolve conflicts silently.** If two skills share the same name with different content, display them clearly and ask the user whether to skip (`--on-conflict skip`) or preserve both as disambiguated copies (`--on-conflict keep-both`).
-4. **Always back up external agent config files before editing.** Use `skillctl backup-config <path>` before changing any MCP JSON/TOML configuration.
-5. **Use dynamic paths only.** Default to `${SKILL_LIBRARY_ROOT:-$HOME/SkillLibrary}` unless the user specifies a custom path.
+1. **Prefer prebuilt releases — do NOT require Go.** Always run `./install.sh` first so the user gets the prebuilt, SHA-256-verified static binary from GitHub Releases (`go build` is used automatically by `./install.sh` only as a fallback when no prebuilt release exists for the user's OS/arch).
+2. **Never delete files blindly.** Always run `migrate --dry-run` first and present the full report to the user before running `--apply`.
+3. **Never touch `.system` or built-in harness directories.** `skillctl migrate` excludes `.system`, `_system`, `builtin`, `builtins`, and dot-directories automatically; never bypass this.
+4. **Never auto-resolve conflicts silently.** If two skills share the same name with different content, display them clearly and ask the user whether to skip (`--on-conflict skip`) or preserve both as disambiguated copies (`--on-conflict keep-both`).
+5. **Always back up external agent config files before editing.** Run `skillctl backup-config <path>` before changing any MCP JSON/TOML configuration.
+6. **Use dynamic paths only.** Default to `${SKILL_LIBRARY_ROOT:-$HOME/SkillLibrary}` unless the user specifies a custom path.
 
 ---
 
-## Step 1: Check Prerequisites & Target Path
+## Step 1: Check Python Prerequisite & Target Path
 
-Verify Go (1.25+) and Python (3.10+) are installed, and confirm the target library path (default: `~/SkillLibrary`):
+Only **Python 3.10+** (standard library only, no `pip install`) and `curl`/`tar` are required. **Do not ask the user to install Go.**
 
 ```bash
-go version
 python3 --version
 export SKILL_LIBRARY_ROOT="${SKILL_LIBRARY_ROOT:-$HOME/SkillLibrary}"
 ```
 
-If Go is missing, stop and ask the user to install Go 1.25+ before continuing.
+---
+
+## Step 2: Install `skillrouter` Binary (Prebuilt GitHub Release + SHA-256 Check)
+
+Run `./install.sh` to auto-detect OS/architecture, download the latest prebuilt binary from `tqagxtqagx-sys/skillrouter` GitHub Releases, verify its SHA-256 checksum against `checksums.txt`, and install it to `~/.local/bin/skillrouter` (falling back to local `go build` only if a prebuilt asset is unavailable):
+
+```bash
+chmod +x ./install.sh
+./install.sh
+"$HOME/.local/bin/skillrouter" --version
+```
+
+Optional convenience copy for `skillctl`:
+
+```bash
+mkdir -p "$HOME/.local/bin"
+cp tools/skillctl.py "$HOME/.local/bin/skillctl"
+chmod +x "$HOME/.local/bin/skillctl"
+```
+
+*(Windows PowerShell users without POSIX `sh` can download `skillrouter_windows_amd64.zip` and `checksums.txt` directly from `https://github.com/tqagxtqagx-sys/skillrouter/releases/latest`, verify with `Get-FileHash -Algorithm SHA256`, and extract `skillrouter.exe`.)*
 
 ---
 
-## Step 2: Initialize the Centralized SkillLibrary
+## Step 3: Initialize the Centralized SkillLibrary
 
 Create the clean library structure (`INVENTORY.md`, `ROUTING.md`, `skills.lock.json`, `.gitignore`) without overwriting existing skills or curated routing rules:
 
@@ -41,7 +61,7 @@ python3 tools/skillctl.py init --library "$SKILL_LIBRARY_ROOT"
 
 ---
 
-## Step 3: Preview Native Skills Migration (`--dry-run`)
+## Step 4: Preview Native Skills Migration (`--dry-run`)
 
 Scan common native agent skill folders (`~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, `~/.gemini/skills`, `~/.cursor/skills`, `~/.config/opencode/skills`, `~/.copilot/skills`, `~/.pi/agent/skills`, `~/.windsurf/skills`) without modifying any file:
 
@@ -60,13 +80,13 @@ Ask the user to confirm:
 2. If conflicts exist: prefer `--on-conflict skip` (leave untouched) or `--on-conflict keep-both` (save extra disambiguated copy in library)?
 3. Optionally pass `--prune-migrated` so originals of newly copied unique skills are also safely archived (`.tar.gz`) and removed from native folders to immediately eliminate recurring prompt context overhead?
 
-**Wait for explicit user confirmation before executing Step 4.**
+**Wait for explicit user confirmation before executing Step 5.**
 
 ---
 
-## Step 4: Apply Migration (`--apply`)
+## Step 5: Apply Migration (`--apply`)
 
-Run the approved migration command:
+Run the user-approved migration command:
 
 ```bash
 # Safe default: copies unique skills, archives (.tar.gz) & removes identical duplicates, skips conflicts
@@ -77,27 +97,6 @@ python3 tools/skillctl.py --root "$SKILL_LIBRARY_ROOT" migrate --apply --on-conf
 ```
 
 Record and report the exact `.tar.gz` safety archive path printed by `skillctl` (stored under `~/.local/state/skillctl/archives/`).
-
----
-
-## Step 5: Build the `skillrouter` Binary & Install `skillctl`
-
-Build the Go MCP server binary into `~/.local/bin/skillrouter` (and optionally link `skillctl`):
-
-```bash
-mkdir -p "$HOME/.local/bin"
-go build -o "$HOME/.local/bin/skillrouter" ./cmd/skillrouter
-"$HOME/.local/bin/skillrouter" --version
-```
-
-Optional convenience install for `skillctl`:
-
-```bash
-cp tools/skillctl.py "$HOME/.local/bin/skillctl"
-chmod +x "$HOME/.local/bin/skillctl"
-```
-
-Ensure `$HOME/.local/bin` is on the user's `PATH`, or reference the absolute path `$HOME/.local/bin/skillrouter` in the MCP configuration.
 
 ---
 
@@ -144,19 +143,28 @@ args = ["--skills-dir", "/ABSOLUTE/PATH/TO/SkillLibrary"]
 
 ---
 
-## Step 7: Strict Verification (`skillctl doctor --strict` + Smoke Check)
+## Step 7: Strict Verification (`skillctl doctor --strict` + MCP Smoke Check)
 
-Run strict health verification on the central library:
+Verify the central library passes strict health checks and the installed `skillrouter` binary responds cleanly over MCP stdio (no Go installation required):
 
 ```bash
 python3 tools/skillctl.py --root "$SKILL_LIBRARY_ROOT" doctor --strict
-```
+python3 tools/skillctl.py --root "$SKILL_LIBRARY_ROOT" sync-all --check
 
-Also verify the compiled binary loads the library cleanly (using `benchmarks/run_eval.py` or a quick MCP `health` handshake, or verifying against `./examples`):
+python3 -B - "$HOME/.local/bin/skillrouter" "$SKILL_LIBRARY_ROOT" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path("benchmarks").resolve()))
+from run_eval import MCPStdioClient
 
-```bash
-go test -race ./...
-python3 -B -m unittest discover -s tools/tests -v
+client = MCPStdioClient([sys.argv[1], "--skills-dir", sys.argv[2]])
+try:
+    health, ms = client.call_tool("health", {})
+    assert health.get("status") in {"ok", "degraded"}, health
+    print(f"MCP health={health['status']} indexed_skills={health['skills']} ({ms:.2f}ms)")
+finally:
+    client.close()
+PY
 ```
 
 ---
@@ -164,8 +172,8 @@ python3 -B -m unittest discover -s tools/tests -v
 ## Step 8: Final Report to the User
 
 Report concisely:
+- Installed `skillrouter` binary path (`~/.local/bin/skillrouter`), version, and SHA-256 verification status
 - Centralized library path (`$SKILL_LIBRARY_ROOT`) and total indexed skills
-- Compiled binary path (`~/.local/bin/skillrouter`) and version
 - Migration summary (copied unique, archived+removed identical duplicates, conflicts skipped/saved, `.system` dirs untouched)
 - Exact `.tar.gz` archive path and external MCP config backup path
-- `skillctl doctor --strict` result (`OK`)
+- `skillctl doctor --strict` and live MCP `health()` status (`OK`)

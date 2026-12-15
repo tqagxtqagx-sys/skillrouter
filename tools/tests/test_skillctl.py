@@ -687,6 +687,64 @@ class SkillCtlUnitTests(unittest.TestCase):
                 else:
                     os.environ["SKILL_LIBRARY_ROOT"] = old_env_root
 
+    def test_install_sh_prebuilt_sha256_verification_and_tamper_rejection(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        installer = repo_root / "install.sh"
+        if not installer.is_file():
+            self.skipTest("install.sh not present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            rel_dir = base / "releases" / "latest" / "download"
+            rel_dir.mkdir(parents=True)
+
+            # Create a mock prebuilt binary inside skillrouter_linux_amd64.tar.gz
+            stage = base / "stage"
+            stage.mkdir()
+            fake_bin = stage / "skillrouter"
+            fake_bin.write_text("#!/usr/bin/env sh\necho 0.3.0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+            asset_name = "skillrouter_linux_amd64.tar.gz"
+            asset_path = rel_dir / asset_name
+            with tarfile.open(asset_path, "w:gz") as tf:
+                tf.add(fake_bin, arcname="skillrouter")
+
+            good_sha = skillctl.compute_file_sha256(asset_path)
+            sums_path = rel_dir / "checksums.txt"
+            sums_path.write_text(f"{good_sha}  {asset_name}\n", encoding="utf-8")
+
+            bin_out = base / "bin_ok"
+            env = {
+                **os.environ,
+                "SKILLROUTER_OS": "linux",
+                "SKILLROUTER_ARCH": "amd64",
+                "SKILLROUTER_RELEASE_BASE_URL": (base / "releases").resolve().as_uri(),
+            }
+            res_ok = subprocess.run(
+                ["sh", str(installer), "--bin-dir", str(bin_out)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            self.assertTrue((bin_out / "skillrouter").is_file())
+            self.assertIn("Installed prebuilt SkillRouter", res_ok.stdout)
+            self.assertIn("version 0.3.0", res_ok.stdout)
+
+            # Tamper with checksums.txt -> installer MUST abort and NOT install binary
+            sums_path.write_text(f"{'0' * 64}  {asset_name}\n", encoding="utf-8")
+            bin_bad = base / "bin_bad"
+            res_bad = subprocess.run(
+                ["sh", str(installer), "--bin-dir", str(bin_bad)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("SHA-256 checksum mismatch", res_bad.stderr)
+            self.assertFalse((bin_bad / "skillrouter").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

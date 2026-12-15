@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional existing tag to publish (e.g. v0.3.0); leave empty to build artifacts only'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Go & Python verification suite
+        run: |
+          test -z "$(gofmt -l .)"
+          go test -race ./...
+          go vet ./...
+          python3 -B -m unittest discover -s tools/tests -v
+
+      - name: Cross-compile static binaries and checksums
+        id: build
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+
+          TAG=""
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+          fi
+
+          VERSION="${TAG#v}"
+          if [ -z "${VERSION}" ]; then
+            VERSION="0.3.0-dev"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+          rm -rf dist
+          mkdir -p dist
+
+          TARGETS=(
+            "darwin arm64 tar.gz"
+            "darwin amd64 tar.gz"
+            "linux amd64 tar.gz"
+            "linux arm64 tar.gz"
+            "windows amd64 zip"
+          )
+
+          for entry in "${TARGETS[@]}"; do
+            read -r GOOS GOARCH EXT <<< "${entry}"
+            STAGE="$(mktemp -d)"
+            BIN_NAME="skillrouter"
+            if [ "${GOOS}" = "windows" ]; then
+              BIN_NAME="skillrouter.exe"
+            fi
+
+            echo "Building ${GOOS}/${GOARCH} (version=${VERSION})..."
+            CGO_ENABLED=0 GOOS="${GOOS}" GOARCH="${GOARCH}" \
+              go build -trimpath \
+              -ldflags="-s -w -X github.com/mhingston/skillrouter/internal/server.Version=${VERSION}" \
+              -o "${STAGE}/${BIN_NAME}" ./cmd/skillrouter
+
+            cp LICENSE README.md "${STAGE}/"
+
+            if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
+              GOT_VER="$("${STAGE}/${BIN_NAME}" --version)"
+              if [ "${GOT_VER}" != "${VERSION}" ]; then
+                echo "error: expected version '${VERSION}', got '${GOT_VER}'" >&2
+                exit 1
+              fi
+            fi
+
+            ARCHIVE="skillrouter_${GOOS}_${GOARCH}.${EXT}"
+            if [ "${EXT}" = "tar.gz" ]; then
+              tar -C "${STAGE}" -czf "dist/${ARCHIVE}" "${BIN_NAME}" LICENSE README.md
+            else
+              (cd "${STAGE}" && zip -q "${GITHUB_WORKSPACE}/dist/${ARCHIVE}" "${BIN_NAME}" LICENSE README.md)
+            fi
+            rm -rf "${STAGE}"
+          done
+
+          (
+            cd dist
+            sha256sum skillrouter_* > checksums.txt
+            sha256sum -c checksums.txt
+          )
+          ls -lh dist/
+
+      - name: Upload release build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: skillrouter-dist-${{ steps.build.outputs.version }}
+          path: dist/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.build.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* \
+              --title "SkillRouter ${TAG}" \
+              --generate-notes
+          fi

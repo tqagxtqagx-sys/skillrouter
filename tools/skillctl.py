@@ -1,0 +1,3298 @@
+#!/usr/bin/env -S python3 -B
+"""Unified CLI manager, lockfile tracker, inventory/routing auto-sync, backup engine, and health doctor for SkillLibrary."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+sys.dont_write_bytecode = True
+
+
+def get_default_library_root() -> Path:
+    return Path(
+        os.environ.get("SKILL_LIBRARY_ROOT", str(Path.home() / "SkillLibrary"))
+    ).expanduser()
+
+
+DEFAULT_LIBRARY_ROOT = get_default_library_root()
+IGNORE_DIRS = {
+    ".git", "__pycache__", "node_modules", ".venv", "venv",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache",
+}
+IGNORE_FILES = {".DS_Store", "Thumbs.db"}
+MAX_SINGLE_FILE_BYTES = 25 * 1024 * 1024  # 25 MB
+LARGE_SKILL_MD_CHARS = 40_000  # ~10k tokens warning threshold
+MAX_BACKUPS_RETAINED = 20
+
+ROUTING_FENCE_BEGIN = "<!-- BEGIN AUTO-SYNCED:SKILLCTL-ROUTING -->"
+ROUTING_FENCE_END = "<!-- END AUTO-SYNCED:SKILLCTL-ROUTING -->"
+
+LIBRARY_GITIGNORE_TEMPLATE = """__pycache__/
+*.egg-info/
+*.py[cod]
+*$py.class
+.DS_Store
+Thumbs.db
+.venv/
+venv/
+node_modules/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.tmp
+*.bak
+"""
+
+DEFAULT_MIGRATE_RELATIVE_SOURCES: tuple[str, ...] = (
+    ".agents/skills",
+    ".codex/skills",
+    ".claude/skills",
+    ".gemini/skills",
+    ".gemini/antigravity/skills",
+    ".gemini/config/skills",
+    ".cursor/skills",
+    ".config/opencode/skills",
+    ".copilot/skills",
+    ".pi/agent/skills",
+    ".windsurf/skills",
+)
+
+MIGRATE_SYSTEM_DIR_NAMES: frozenset[str] = frozenset({
+    ".system",
+    "_system",
+    "__system__",
+    "builtin",
+    "builtins",
+    "system-skills",
+})
+
+PROTECTED_BOOTSTRAP_SKILLS: frozenset[str] = frozenset({
+    "find-skills",
+})
+
+
+@dataclass(frozen=True)
+class SkillRecord:
+    name: str
+    description: str
+    skill_md: Path
+    skill_dir: Path
+    rel_dir: str
+    rel_skill_md: str
+    scope: str  # "personal" | "plugin"
+    plugin_group: str | None
+    char_count: int
+    line_count: int
+    keywords: tuple[str, ...] = ()
+    explicit_domain: str | None = None
+    valid: bool = True
+    error: str | None = None
+
+
+def utc_now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def utc_timestamp_compact() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Atomic File I/O & Automatic Off-Tree Backups
+# ---------------------------------------------------------------------------
+
+def atomic_write_text(target: Path, content: str) -> None:
+    """Atomically write UTF-8 text via same-directory temp file + fsync + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def state_backup_root(library_root: Path) -> Path:
+    base = Path(
+        os.environ.get("SKILLCTL_STATE_DIR", str(Path.home() / ".local" / "state" / "skillctl"))
+    ).expanduser()
+    slug_hash = hashlib.sha256(str(library_root.resolve()).encode("utf-8")).hexdigest()[:8]
+    slug = f"{library_root.name}-{slug_hash}"
+    broot = base / "backups" / slug
+    broot.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return broot
+
+
+def prune_backups(broot: Path, keep: int = MAX_BACKUPS_RETAINED) -> None:
+    if not broot.is_dir():
+        return
+    snaps = sorted(
+        (d for d in broot.iterdir() if d.is_dir() and (d / "manifest.json").is_file()),
+        key=lambda p: p.name,
+    )
+    if len(snaps) <= keep:
+        return
+    for old in snaps[: len(snaps) - keep]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def create_backup_snapshot(
+    library_root: Path,
+    operation: str,
+    rel_paths: list[str] | None = None,
+) -> Path:
+    """Snapshot metadata files (and optional skill folders) into off-tree ~/.local/state/skillctl/backups/."""
+    broot = state_backup_root(library_root)
+    snap_id = f"{utc_timestamp_compact()}-{operation}-{os.getpid()}"
+    snap_dir = broot / snap_id
+    files_dir = snap_dir / "files"
+    files_dir.mkdir(parents=True, exist_ok=True)
+
+    default_meta = ["skills.lock.json", "INVENTORY.md", "ROUTING.md"]
+    targets = list(dict.fromkeys(default_meta + (rel_paths or [])))
+    recorded: list[dict[str, Any]] = []
+
+    for rel in targets:
+        src = library_root / rel
+        if not src.exists() and not src.is_symlink():
+            continue
+        dst = files_dir / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_dir() and not src.is_symlink():
+            shutil.copytree(src, dst, ignore=ignore_junk, symlinks=True)
+            recorded.append({"path": rel, "kind": "dir"})
+        elif src.is_file() and not src.is_symlink():
+            shutil.copy2(src, dst)
+            recorded.append({"path": rel, "kind": "file"})
+
+    manifest = {
+        "snapshot_id": snap_id,
+        "operation": operation,
+        "library_root": str(library_root),
+        "created_at": utc_now_iso(),
+        "items": recorded,
+    }
+    atomic_write_text(snap_dir / "manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    prune_backups(broot)
+    return snap_dir
+
+
+def backup_external_config(config_path: Path) -> Path | None:
+    """Take an automatic timestamped backup before any tool modifies an external config file."""
+    cfg = config_path.expanduser().resolve()
+    if not cfg.is_file():
+        return None
+    base = Path(
+        os.environ.get("SKILLCTL_STATE_DIR", str(Path.home() / ".local" / "state" / "skillctl"))
+    ).expanduser()
+    ext_dir = base / "external-configs"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    dst = ext_dir / f"{cfg.name}.{utc_timestamp_compact()}.{os.getpid()}.bak"
+    shutil.copy2(cfg, dst)
+    return dst
+
+
+# ---------------------------------------------------------------------------
+# YAML Frontmatter Parser (yaml.v3-aligned stdlib subset)
+# ---------------------------------------------------------------------------
+
+def _strip_inline_yaml_comment(raw: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(raw):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or raw[idx - 1].isspace():
+                return raw[:idx].rstrip()
+    return raw.strip()
+
+
+def _unquote_yaml_scalar(val: str) -> str:
+    val = val.strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        inner = val[1:-1]
+        return (
+            inner.replace('\\"', '"')
+            .replace("\\n", "\n")
+            .replace("\\t", "\t")
+            .replace("\\\\", "\\")
+        )
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    return val
+
+
+def _has_unquoted_colon_mapping(val: str) -> bool:
+    """Detect unquoted `foo: bar` flow mapping errors that Go yaml.v3 rejects."""
+    s = val.strip()
+    if not s or s[0] in {'"', "'", "[", "{"}:
+        return False
+    return ": " in s or s.endswith(":")
+
+
+def parse_frontmatter(text: str) -> tuple[bool, dict[str, str]]:
+    """Parse YAML frontmatter matching Go yaml.v3 rules (single-line, plain multi-line, | / > blocks, nested metadata)."""
+    clean = text.lstrip("\ufeff").replace("\r\n", "\n")
+    m = re.match(r"^---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", clean, re.S)
+    if not m:
+        return False, {}
+
+    lines = m.group(1).splitlines()
+    data: dict[str, str] = {}
+    keywords: list[str] = []
+    explicit_domain = ""
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            i += 1
+            continue
+        if line.startswith((" ", "\t")):
+            i += 1
+            continue
+        km = re.match(r"^([A-Za-z0-9_-]+):(?:[ \t]*(.*))?$", line)
+        if not km:
+            return False, {"_parse_error": f"invalid YAML line: {line[:60]}"}
+        key = km.group(1)
+        raw_val = (km.group(2) or "").strip()
+
+        # Block scalars: >, >-, >+, |, |-, |+
+        if raw_val in {">", ">-", "|", "|-", ">+", "|+"}:
+            is_literal = raw_val.startswith("|")
+            block_lines: list[str] = []
+            base_indent: int | None = None
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if not nxt.strip():
+                    block_lines.append("")
+                    i += 1
+                    continue
+                indent = len(nxt) - len(nxt.lstrip(" \t"))
+                if indent == 0:
+                    break
+                if base_indent is None:
+                    base_indent = indent
+                content_part = nxt[min(indent, base_indent):] if is_literal else nxt.strip()
+                block_lines.append(content_part)
+                i += 1
+            while block_lines and block_lines[0] == "":
+                block_lines.pop(0)
+            while block_lines and block_lines[-1] == "":
+                block_lines.pop()
+            if is_literal:
+                val = "\n".join(block_lines)
+            else:
+                paragraphs: list[str] = []
+                cur: list[str] = []
+                for part in block_lines:
+                    if part == "":
+                        if cur:
+                            paragraphs.append(" ".join(cur))
+                            cur = []
+                    else:
+                        cur.append(part)
+                if cur:
+                    paragraphs.append(" ".join(cur))
+                val = "\n".join(paragraphs)
+            data[key] = val.strip()
+            continue
+
+        # Empty value -> nested mapping (e.g. metadata:), sequence (tags:\n- a), or indented scalar
+        if raw_val == "":
+            i += 1
+            seq_items: list[str] = []
+            sub_lines: list[str] = []
+            cur_subkey: str | None = None
+            while i < len(lines):
+                nxt = lines[i]
+                nstrip = nxt.strip()
+                if not nstrip or nstrip.startswith("#"):
+                    i += 1
+                    continue
+                indent = len(nxt) - len(nxt.lstrip(" \t"))
+                if indent == 0 and not nstrip.startswith("- "):
+                    break
+                if key == "metadata":
+                    sub_km = re.match(r"^[ \t]+([A-Za-z0-9_-]+):[ \t]*(.*)$", nxt)
+                    if sub_km:
+                        cur_subkey = sub_km.group(1)
+                        sval = _unquote_yaml_scalar(_strip_inline_yaml_comment(sub_km.group(2)))
+                        if sval.startswith("[") and sval.endswith("]"):
+                            items = [_unquote_yaml_scalar(x) for x in sval[1:-1].split(",") if x.strip()]
+                            if cur_subkey in {"keywords", "tags"}:
+                                keywords.extend(items)
+                        elif sval:
+                            if cur_subkey in {"category", "domain"}:
+                                keywords.append(sval)
+                                if cur_subkey == "domain":
+                                    explicit_domain = sval
+                            elif cur_subkey in {"keywords", "tags"}:
+                                keywords.append(sval)
+                    elif nstrip.startswith("- ") and cur_subkey in {"keywords", "tags"}:
+                        keywords.append(_unquote_yaml_scalar(_strip_inline_yaml_comment(nstrip[2:])))
+                elif nstrip.startswith("- "):
+                    item_val = _unquote_yaml_scalar(_strip_inline_yaml_comment(nstrip[2:]))
+                    if item_val:
+                        seq_items.append(item_val)
+                        if key in {"tags", "keywords"}:
+                            keywords.append(item_val)
+                else:
+                    sub_lines.append(nstrip)
+                i += 1
+            if seq_items:
+                data[key] = ", ".join(seq_items)
+            elif sub_lines:
+                data[key] = " ".join(sub_lines).strip()
+            else:
+                data.setdefault(key, "")
+            continue
+
+        # Single-line scalar (with optional indented plain-scalar continuation lines)
+        val_clean = _strip_inline_yaml_comment(raw_val)
+        if key in {"name", "description", "when_to_use"} and _has_unquoted_colon_mapping(val_clean):
+            return False, {"_parse_error": f"unquoted colon in '{key}' breaks YAML parser (wrap value in quotes)"}
+        if val_clean.startswith("[") and val_clean.endswith("]"):
+            if key in {"name", "description"}:
+                return False, {"_parse_error": f"'{key}' must be a YAML string, not a list"}
+            items = [_unquote_yaml_scalar(x) for x in val_clean[1:-1].split(",") if x.strip()]
+            if key in {"tags", "keywords"}:
+                keywords.extend(items)
+            data[key] = ", ".join(items)
+            i += 1
+            continue
+
+        unq = _unquote_yaml_scalar(val_clean)
+        is_quoted = len(val_clean) >= 2 and val_clean[0] in {'"', "'"} and val_clean[-1] == val_clean[0]
+        i += 1
+        if not is_quoted:
+            cont: list[str] = [unq]
+            while i < len(lines):
+                nxt = lines[i]
+                if not nxt.strip():
+                    i += 1
+                    continue
+                if nxt.startswith((" ", "\t")) and not nxt.lstrip().startswith("- "):
+                    cont.append(_strip_inline_yaml_comment(nxt.strip()))
+                    i += 1
+                else:
+                    break
+            unq = " ".join(part for part in cont if part)
+        data[key] = unq
+        if key == "domain" and unq:
+            explicit_domain = unq
+
+    if data.get("when_to_use"):
+        base_desc = data.get("description", "").strip()
+        wtu = data["when_to_use"].strip()
+        data["description"] = f"{base_desc} {wtu}".strip() if base_desc else wtu
+    if keywords:
+        data["_keywords"] = "|".join(dict.fromkeys(k.strip() for k in keywords if k.strip()))
+    if explicit_domain:
+        data["_domain"] = explicit_domain.strip()
+    return True, data
+
+
+def parse_skill_name(skill_dir: Path) -> str:
+    skill_md = skill_dir / "SKILL.md"
+    if skill_md.is_file() and not skill_md.is_symlink():
+        ok, fm = parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
+        if ok and fm.get("name"):
+            return fm["name"].strip()
+    return skill_dir.name
+
+
+def is_ignored_directory(name: str) -> bool:
+    return name in IGNORE_DIRS or name.endswith(".egg-info")
+
+
+def compute_file_sha256(fpath: Path) -> str:
+    h = hashlib.sha256()
+    with fpath.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def compute_dir_sha256(directory: Path) -> str:
+    """Compute a deterministic chunked SHA-256 digest across all regular non-ignored files in directory."""
+    h = hashlib.sha256()
+    files: list[tuple[str, Path]] = []
+    for dirpath, dirnames, filenames in os.walk(directory):
+        dirnames[:] = sorted(
+            d for d in dirnames if not is_ignored_directory(d) and not (Path(dirpath) / d).is_symlink()
+        )
+        dpath = Path(dirpath)
+        for fn in sorted(filenames):
+            if fn in IGNORE_FILES or fn.endswith((".pyc", ".pyo")):
+                continue
+            fpath = dpath / fn
+            if fpath.is_symlink():
+                continue
+            if fpath.is_file():
+                rel = fpath.relative_to(directory).as_posix()
+                files.append((rel, fpath))
+    files.sort(key=lambda item: item[0])
+    for rel, fpath in files:
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        with fpath.open("rb") as fh:
+            while True:
+                chunk = fh.read(256 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def compact_summary(desc: str, max_chars: int = 140) -> str:
+    s = " ".join(desc.split())
+    if not s:
+        return ""
+    s = re.sub(
+        r"(?i)^(?:this skill should be used when(?:ever)?(?:\s+the user asks(?:\s+for help with|\s+anything about|\s+to)?)?\s*|use this skill (?:every time|whenever|when|for|to)\s*(?:the user (?:wants to|asks (?:for help with|to))?\s*)?|use when(?:ever)?\s*)",
+        "",
+        s,
+    ).lstrip(":,-— ")
+    if s:
+        s = s[0].upper() + s[1:]
+    if len(s) <= max_chars:
+        return s
+    cut = s[: max_chars - 1]
+    sp = cut.rfind(" ")
+    if sp >= 50:
+        cut = cut[:sp]
+    return cut.rstrip(" ,;:-") + "…"
+
+
+# ---------------------------------------------------------------------------
+# Library Scanner & Link Validator
+# ---------------------------------------------------------------------------
+
+def scan_library(root: Path) -> tuple[list[SkillRecord], list[tuple[str, str]]]:
+    """Scan SkillLibrary root and return (records, frontmatter_errors)."""
+    records: list[SkillRecord] = []
+    fm_errors: list[tuple[str, str]] = []
+    if not root.exists():
+        return records, fm_errors
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel_parts = Path(dirpath).relative_to(root).parts
+        if not rel_parts:
+            dirnames[:] = sorted(
+                d for d in dirnames if not is_ignored_directory(d) and d != "_tools"
+            )
+        else:
+            dirnames[:] = sorted(d for d in dirnames if not is_ignored_directory(d))
+
+        smd_candidates = [fn for fn in filenames if fn.lower() == "skill.md"]
+        if not smd_candidates:
+            continue
+        smd_name = "SKILL.md" if "SKILL.md" in smd_candidates else smd_candidates[0]
+
+        sdir = Path(dirpath)
+        smd = sdir / smd_name
+        rel_dir = sdir.relative_to(root).as_posix()
+        rel_smd = smd.relative_to(root).as_posix()
+        parts = sdir.relative_to(root).parts
+        if parts and parts[0] == "_plugins":
+            scope = "plugin"
+            plugin_group = parts[1] if len(parts) > 1 else "_plugins"
+        else:
+            scope = "personal"
+            plugin_group = None
+
+        if smd.is_symlink():
+            err_msg = "broken symlink" if not smd.exists() else "symlink SKILL.md is not allowed"
+            fm_errors.append((rel_smd, err_msg))
+            records.append(
+                SkillRecord(
+                    name=sdir.name,
+                    description="",
+                    skill_md=smd,
+                    skill_dir=sdir,
+                    rel_dir=rel_dir,
+                    rel_skill_md=rel_smd,
+                    scope=scope,
+                    plugin_group=plugin_group,
+                    char_count=0,
+                    line_count=0,
+                    valid=False,
+                    error=err_msg,
+                )
+            )
+            continue
+
+        try:
+            txt = smd.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            err_msg = "SKILL.md is not valid UTF-8"
+            fm_errors.append((rel_smd, err_msg))
+            records.append(
+                SkillRecord(
+                    name=sdir.name,
+                    description="",
+                    skill_md=smd,
+                    skill_dir=sdir,
+                    rel_dir=rel_dir,
+                    rel_skill_md=rel_smd,
+                    scope=scope,
+                    plugin_group=plugin_group,
+                    char_count=0,
+                    line_count=0,
+                    valid=False,
+                    error=err_msg,
+                )
+            )
+            continue
+        except OSError as exc:
+            err_msg = f"unreadable file ({exc.strerror or exc})"
+            fm_errors.append((rel_smd, err_msg))
+            records.append(
+                SkillRecord(
+                    name=sdir.name,
+                    description="",
+                    skill_md=smd,
+                    skill_dir=sdir,
+                    rel_dir=rel_dir,
+                    rel_skill_md=rel_smd,
+                    scope=scope,
+                    plugin_group=plugin_group,
+                    char_count=0,
+                    line_count=0,
+                    valid=False,
+                    error=err_msg,
+                )
+            )
+            continue
+
+        ok, fm = parse_frontmatter(txt)
+        rec_errors: list[str] = []
+        kw_tuple: tuple[str, ...] = ()
+        exp_dom: str | None = None
+        if not ok:
+            parse_err = fm.get("_parse_error", "missing YAML frontmatter")
+            rec_errors.append(parse_err)
+            fm_errors.append((rel_smd, parse_err))
+            name = sdir.name
+            desc = ""
+        else:
+            name = fm.get("name", "").strip()
+            desc = fm.get("description", "").strip()
+            if fm.get("_keywords"):
+                kw_tuple = tuple(k for k in fm["_keywords"].split("|") if k)
+            exp_dom = fm.get("_domain") or None
+            if not name:
+                rec_errors.append("missing 'name' in frontmatter")
+                fm_errors.append((rel_smd, "missing 'name' in frontmatter"))
+                name = sdir.name
+            if not desc:
+                rec_errors.append("missing 'description' in frontmatter")
+                fm_errors.append((rel_smd, "missing 'description' in frontmatter"))
+
+        records.append(
+            SkillRecord(
+                name=name,
+                description=desc,
+                skill_md=smd,
+                skill_dir=sdir,
+                rel_dir=rel_dir,
+                rel_skill_md=rel_smd,
+                scope=scope,
+                plugin_group=plugin_group,
+                char_count=len(txt),
+                line_count=len(txt.splitlines()),
+                keywords=kw_tuple,
+                explicit_domain=exp_dom,
+                valid=not rec_errors,
+                error="; ".join(rec_errors) if rec_errors else None,
+            )
+        )
+
+    records.sort(key=lambda r: r.rel_skill_md)
+    return records, fm_errors
+
+
+def strip_markdown_code(text: str) -> str:
+    """Remove fenced code blocks and inline code spans before link extraction."""
+    no_fenced = re.sub(r"(?ms)^[ \t]*(?:```|~~~).*?^[ \t]*(?:```|~~~)[^\n]*", "", text)
+    no_inline = re.sub(r"`[^`\n]+`", "", no_fenced)
+    return no_inline
+
+
+def find_broken_relative_links(records: list[SkillRecord], root: Path | None = None) -> list[tuple[str, str]]:
+    """Find genuinely broken relative file links (or links escaping library root) across all SKILL.md files."""
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    broken: list[tuple[str, str]] = []
+    placeholder_targets = {"url", "URL", "link", "path", "file"}
+    lib_root_res = root.resolve() if root is not None else None
+
+    for rec in records:
+        if not rec.valid or rec.skill_md.is_symlink():
+            continue
+        try:
+            txt = rec.skill_md.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            broken.append((rec.rel_skill_md, "<unreadable SKILL.md>"))
+            continue
+        cleaned = strip_markdown_code(txt)
+        bound_res = lib_root_res or rec.skill_dir.resolve()
+        for raw_target in link_re.findall(cleaned):
+            target = raw_target.strip()
+            if not target or "\n" in target:
+                continue
+            if " " in target and (target.endswith('"') or target.endswith("'")):
+                target = target.split(" ", 1)[0].strip()
+            target_path = target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not target_path:
+                continue
+            if target_path.startswith(
+                ("http://", "https://", "mailto:", "file://", "sidecar://", "tel:", "#")
+            ):
+                continue
+            if target_path.startswith(("/", "=", "<")):
+                continue
+            if target_path in placeholder_targets or target_path.startswith("path/to/"):
+                continue
+            resolved = (rec.skill_dir / target_path).resolve()
+            if not resolved.exists() or not resolved.is_relative_to(bound_res):
+                broken.append((rec.rel_skill_md, raw_target))
+    return broken
+
+
+# ---------------------------------------------------------------------------
+# 4-Tier Deterministic Skill Domain Classifier
+# ---------------------------------------------------------------------------
+
+CANONICAL_DOMAINS: tuple[str, ...] = (
+    "Caveman & Context Engineering",
+    "Remotion Video Suite",
+    "Three.js & WebGL 3D",
+    "Blender & 3D Production",
+    "Short-Form, Character & Code-Driven Video",
+    "NLE & Post-Production Tools",
+    "FFmpeg, Video & VFX Pipelines",
+    "Generative Media & Cinema Direction",
+    "Audio, Voice, Music & DAW Production",
+    "Android, Kotlin & Jetpack Compose",
+    "Software Engineering, Architecture & Security",
+    "General & Agent Utilities",
+)
+
+PREFIX_DOMAIN_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "Caveman & Context Engineering",
+        (
+            "cavecrew", "caveman", "caveman-", "megacave", "ultracave",
+            "context-engineering", "strategic-compact", "handoff",
+            "principle-guard-the-context-window", "investigate-first", "verify-and-stop",
+        ),
+    ),
+    ("Remotion Video Suite", ("remotion-",)),
+    ("Three.js & WebGL 3D", ("threejs-",)),
+    ("Blender & 3D Production", ("blender-", "text-to-blender", "animation-quality-gate")),
+    (
+        "Short-Form, Character & Code-Driven Video",
+        (
+            "cartoon-3d-short", "directing-stickman-videos", "stick-figure",
+            "zach-d-films", "zach-3d-films", "shorts", "hyperframes", "hyperframes-",
+            "manim-", "manimce-", "svg-character-animation",
+        ),
+    ),
+    (
+        "NLE & Post-Production Tools",
+        (
+            "davinci-resolve-", "capcut-", "after-effects", "premiere-pro-",
+            "nle-bridge-skill", "auto-editor", "auto-editor-",
+        ),
+    ),
+    (
+        "FFmpeg, Video & VFX Pipelines",
+        (
+            "ffmpeg", "ffmpeg-", "video-director", "video-editing-skill", "video-shotcraft",
+            "vfx-compositing", "media-analysis", "media-use", "qc-skill",
+            "audio-reactive-video-composition", "gsap-", "moviepy", "color-grading",
+            "color-motion",
+        ),
+    ),
+    (
+        "Generative Media & Cinema Direction",
+        (
+            "cinematic-", "comfyui-", "editing-montage", "generated-media-qa",
+            "lighting-direction", "motion-design", "motion-graphics-direction",
+            "performance-direction", "storyboard-previsualization",
+            "title-kinetic-typography", "virtual-production-icvfx",
+            "asset-continuity-management", "beat-sync-editing", "codex-imagegen",
+        ),
+    ),
+    (
+        "Audio, Voice, Music & DAW Production",
+        (
+            "audio-", "sound-", "dialogue-editing-adr", "music", "music-",
+            "speech-", "text-to-speech", "transcription-skill", "subtitle-skill",
+            "voice-", "dubbing", "earshot", "real-sound", "openverse-sfx",
+            "strudel", "vocal-chain", "ui-sound-design", "podcast-production",
+            "librosa-audio", "arrangement-coach", "mastering-prep", "mixer-doctor",
+            "producer-mode",
+        ),
+    ),
+    (
+        "Android, Kotlin & Jetpack Compose",
+        (
+            "android-", "kotlin-", "compose-", "anr-audit-and-fix",
+            "edge-to-edge", "jetpack-compose-performance", "navigation-3", "r8-analyzer",
+        ),
+    ),
+    (
+        "Software Engineering, Architecture & Security",
+        (
+            "api-", "archify", "backend-patterns", "change-impact", "coding-standards",
+            "design-md", "e2e-testing", "find-security-vulnerabilities-in-code",
+            "frontend-patterns", "graphify", "lean-build", "migration",
+            "owasp-top-10-testing", "reverse-engineer-anything", "safe-refactor",
+            "security-review", "surgical-patch", "tdd-workflow",
+            "vercel-react-best-practices", "verification-loop",
+        ),
+    ),
+)
+
+REPO_DOMAIN_HINTS: tuple[tuple[str, str], ...] = (
+    ("elevenlabs", "Audio, Voice, Music & DAW Production"),
+    ("ableton", "Audio, Voice, Music & DAW Production"),
+    ("davinci-resolve", "NLE & Post-Production Tools"),
+    ("generative-media", "Generative Media & Cinema Direction"),
+    ("hyperframes", "Short-Form, Character & Code-Driven Video"),
+    ("manim", "Short-Form, Character & Code-Driven Video"),
+    ("animation-skills", "Short-Form, Character & Code-Driven Video"),
+    ("stickman", "Short-Form, Character & Code-Driven Video"),
+    ("gsap", "FFmpeg, Video & VFX Pipelines"),
+    ("remotion", "Remotion Video Suite"),
+    ("threejs", "Three.js & WebGL 3D"),
+    ("blender", "Blender & 3D Production"),
+    ("android", "Android, Kotlin & Jetpack Compose"),
+    ("caveman", "Caveman & Context Engineering"),
+)
+
+DOMAIN_KEYWORD_LEXICON: tuple[tuple[str, tuple[tuple[str, int], ...]], ...] = (
+    (
+        "Android, Kotlin & Jetpack Compose",
+        (
+            ("jetpack compose", 6), ("android", 5), ("kotlin", 5), ("gradle", 4),
+            ("adb", 4), ("avd", 4), ("anr", 5), ("coroutines", 4), ("apk", 3),
+        ),
+    ),
+    (
+        "Blender & 3D Production",
+        (("blender", 6), ("bpy", 5), ("eevee", 5), ("cycles", 4), ("fbx", 3), ("armature", 4)),
+    ),
+    (
+        "Three.js & WebGL 3D",
+        (("three.js", 6), ("threejs", 6), ("react three fiber", 6), ("webgl", 5), ("glsl", 4)),
+    ),
+    (
+        "Remotion Video Suite",
+        (("remotion", 7), ("@remotion", 7)),
+    ),
+    (
+        "NLE & Post-Production Tools",
+        (
+            ("davinci resolve", 7), ("after effects", 7), ("premiere pro", 7),
+            ("capcut", 7), ("fcpxml", 6), ("opentimelineio", 6), ("auto-editor", 6),
+        ),
+    ),
+    (
+        "Short-Form, Character & Code-Driven Video",
+        (
+            ("stickman", 6), ("stick-figure", 6), ("stick figure", 6), ("manim", 7),
+            ("hyperframes", 7), ("youtube shorts", 5), ("tiktok", 4), ("cartoon", 4),
+        ),
+    ),
+    (
+        "Audio, Voice, Music & DAW Production",
+        (
+            ("elevenlabs", 7), ("ableton", 7), ("earshot", 7), ("strudel", 7),
+            ("foley", 6), ("loudness", 5), ("lufs", 5), ("voiceover", 5),
+            ("text-to-speech", 6), ("speech-to-text", 6), ("transcription", 5),
+            ("subtitle", 5), ("sfx", 5), ("audio", 4), ("podcast", 5), ("vocal", 5),
+        ),
+    ),
+    (
+        "Generative Media & Cinema Direction",
+        (
+            ("comfyui", 7), ("storyboard", 5), ("cinematic", 5), ("cinematography", 5),
+            ("color grading", 5), ("kinetic typography", 6), ("icvfx", 6), ("imagegen", 5),
+        ),
+    ),
+    (
+        "FFmpeg, Video & VFX Pipelines",
+        (("ffmpeg", 6), ("ffprobe", 6), ("gsap", 6), ("moviepy", 6), ("vfx", 5), ("video", 3)),
+    ),
+    (
+        "Caveman & Context Engineering",
+        (("caveman", 7), ("context window", 5), ("token efficiency", 5), ("handoff", 5)),
+    ),
+    (
+        "Software Engineering, Architecture & Security",
+        (
+            ("owasp", 6), ("vulnerability", 5), ("security", 4), ("refactor", 5),
+            ("reverse engineer", 6), ("architecture", 4), ("api", 3), ("tdd", 5),
+            ("e2e", 4), ("react", 3), ("typescript", 3),
+        ),
+    ),
+)
+
+
+def classify_skill_record(
+    rec: SkillRecord,
+    lock_meta: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Deterministically classify a skill into (domain_label, source_tier)."""
+    if rec.scope == "plugin":
+        return f"plugin:{rec.plugin_group or '_plugins'}", "plugin"
+
+    # Tier 0: Explicit frontmatter override
+    if rec.explicit_domain and rec.explicit_domain in CANONICAL_DOMAINS:
+        return rec.explicit_domain, "override"
+
+    top_folder = rec.rel_dir.split("/", 1)[0]
+    candidates_names = (rec.name.lower(), top_folder.lower())
+
+    # Tier 1: High-precision prefix / exact suite rules
+    for domain, prefixes in PREFIX_DOMAIN_RULES:
+        for pref in prefixes:
+            for cname in candidates_names:
+                if pref.endswith("-"):
+                    if cname.startswith(pref) or cname == pref[:-1]:
+                        return domain, "prefix"
+                elif cname == pref:
+                    return domain, "prefix"
+
+    # Tier 2: Provenance repository URL / source hints
+    if lock_meta:
+        prov = f"{lock_meta.get('source') or ''} {lock_meta.get('repo_url') or ''}".lower()
+        for needle, domain in REPO_DOMAIN_HINTS:
+            if needle in prov:
+                return domain, "repo"
+
+    # Tier 3: Weighted keyword scorer across name + description + metadata keywords
+    hay = f"{rec.name} {rec.description} {' '.join(rec.keywords)}".lower()
+    best_domain = "General & Agent Utilities"
+    best_score = 0
+    for domain, terms in DOMAIN_KEYWORD_LEXICON:
+        score = 0
+        for phrase, weight in terms:
+            if re.search(r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])", hay):
+                score += weight
+        if score > best_score:
+            best_score = score
+            best_domain = domain
+    if best_score >= 4:
+        return best_domain, "keywords"
+
+    # Tier 4: General fallback
+    return "General & Agent Utilities", "fallback"
+
+
+# ---------------------------------------------------------------------------
+# Lockfile Management (with Integrity-Pinned Acknowledged Large Files)
+# ---------------------------------------------------------------------------
+
+def lockfile_path(root: Path) -> Path:
+    return root / "skills.lock.json"
+
+
+def load_lockfile(root: Path) -> dict[str, Any]:
+    lpath = lockfile_path(root)
+    if lpath.is_file():
+        try:
+            parsed = json.loads(lpath.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                return parsed
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"warning: corrupt lockfile at {lpath} ({exc}); rebuilding from disk", file=sys.stderr)
+    return {
+        "schema_version": 1,
+        "library_root": str(root),
+        "generated_at": utc_now_iso(),
+        "skills": {},
+    }
+
+
+def build_synced_lockfile(
+    root: Path,
+    existing: dict[str, Any] | None = None,
+    overrides: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Build synchronized lockfile dict and return (new_lock, changed)."""
+    root = root.expanduser().resolve()
+    prev = existing if existing is not None else load_lockfile(root)
+    prev_skills: dict[str, Any] = prev.get("skills", {}) if isinstance(prev.get("skills"), dict) else {}
+    ack_large: dict[str, Any] = (
+        dict(prev["acknowledged_large_files"])
+        if isinstance(prev.get("acknowledged_large_files"), dict)
+        else {}
+    )
+    overrides = overrides or {}
+    now = utc_now_iso()
+
+    records, _ = scan_library(root)
+    prev_by_path = {
+        v.get("path"): v for v in prev_skills.values() if isinstance(v, dict) and v.get("path")
+    }
+
+    new_skills: dict[str, Any] = {}
+    for rec in sorted(records, key=lambda r: (r.name, r.rel_dir)):
+        if not rec.valid:
+            continue
+        if rec.name in new_skills:
+            # Deterministic first-path retention; doctor flags duplicate_name explicitly
+            continue
+        digest = compute_dir_sha256(rec.skill_dir)
+        old = overrides.get(rec.name) or prev_skills.get(rec.name) or prev_by_path.get(rec.rel_dir) or {}
+        default_source_type = "plugin-sync" if rec.scope == "plugin" else "legacy-local"
+        old_digest = old.get("content_sha256")
+        updated_at = old.get("updated_at") if (old_digest == digest and old.get("updated_at")) else now
+        domain_label, class_src = classify_skill_record(rec, old)
+
+        new_skills[rec.name] = {
+            "path": rec.rel_dir,
+            "scope": rec.scope,
+            "domain": domain_label,
+            "classification_source": class_src,
+            "source_type": old.get("source_type", default_source_type),
+            "source": old.get("source"),
+            "repo_url": old.get("repo_url"),
+            "branch": old.get("branch"),
+            "subpath": old.get("subpath"),
+            "commit_sha": old.get("commit_sha"),
+            "content_sha256": digest,
+            "updated_at": updated_at,
+        }
+
+    prev_ack = prev.get("acknowledged_large_files")
+    changed = (
+        new_skills != prev_skills
+        or prev.get("library_root") != str(root)
+        or (bool(ack_large) and prev_ack != ack_large)
+    )
+    generated_at = now if (changed or not prev.get("generated_at")) else prev["generated_at"]
+    doc: dict[str, Any] = {
+        "schema_version": 1,
+        "library_root": str(root),
+        "generated_at": generated_at,
+        "skills": new_skills,
+    }
+    if ack_large:
+        doc["acknowledged_large_files"] = dict(sorted(ack_large.items()))
+    return doc, changed
+
+
+def write_lockfile(root: Path, overrides: dict[str, dict[str, Any]] | None = None) -> bool:
+    existing = load_lockfile(root)
+    existed_on_disk = lockfile_path(root).is_file()
+    doc, changed = build_synced_lockfile(root, existing=existing, overrides=overrides)
+    if changed or not existed_on_disk:
+        atomic_write_text(
+            lockfile_path(root),
+            json.dumps(doc, indent=2, ensure_ascii=False, sort_keys=False) + "\n",
+        )
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Inventory & Fence-Protected Routing Auto-Generation
+# ---------------------------------------------------------------------------
+
+def detect_multi_plugin_variants(records: list[SkillRecord]) -> list[tuple[SkillRecord, SkillRecord]]:
+    """Dynamically detect disambiguated multi-plugin / personal+plugin variant pairs."""
+    valid = [r for r in records if r.valid]
+    by_folder_base: dict[str, list[SkillRecord]] = defaultdict(list)
+    for r in valid:
+        folder_base = Path(r.rel_dir).name.lower().replace("_", "-")
+        by_folder_base[folder_base].append(r)
+
+    pairs: list[tuple[SkillRecord, SkillRecord]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for _, group in sorted(by_folder_base.items()):
+        if len(group) == 2 and group[0].name != group[1].name:
+            a, b = sorted(group, key=lambda x: x.name)
+            key = (a.name, b.name)
+            if key not in seen_pairs:
+                seen_pairs.add(key)
+                pairs.append((a, b))
+
+    # Also catch stem-suffixed plugin variants (e.g. foo vs foo-plugin / foo-gcp / foo-chemistry)
+    by_name = {r.name: r for r in valid}
+    suffixes = ("-plugin", "-gcp", "-chemistry", "-literature", "-scientific-literature")
+    for r in sorted(valid, key=lambda x: x.name):
+        for suf in suffixes:
+            if r.name.endswith(suf):
+                stem = r.name[: -len(suf)]
+                if stem in by_name and by_name[stem].name != r.name:
+                    a, b = sorted((by_name[stem], r), key=lambda x: x.name)
+                    key = (a.name, b.name)
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        pairs.append((a, b))
+    pairs.sort(key=lambda ab: (ab[0].name, ab[1].name))
+    return pairs
+
+
+def generate_inventory_markdown(root: Path) -> str:
+    root = root.expanduser().resolve()
+    records, _ = scan_library(root)
+    valid_records = [r for r in records if r.valid]
+    lock_skills = load_lockfile(root).get("skills", {})
+
+    personal = [r for r in valid_records if r.scope == "personal"]
+    plugins = [r for r in valid_records if r.scope == "plugin"]
+
+    name_counts: dict[str, int] = defaultdict(int)
+    for r in valid_records:
+        name_counts[r.name] += 1
+    collision_count = sum(1 for c in name_counts.values() if c > 1)
+
+    # Group top-level personal skills by their actual classified SkillRecord
+    top_level_by_folder: dict[str, SkillRecord] = {}
+    for rec in personal:
+        top = rec.rel_dir.split("/", 1)[0]
+        if "/" not in rec.rel_dir or top not in top_level_by_folder:
+            top_level_by_folder[top] = rec
+
+    nested_personal = [r for r in personal if "/" in r.rel_dir]
+
+    by_domain: dict[str, list[str]] = defaultdict(list)
+    for folder, rec in sorted(top_level_by_folder.items()):
+        dom, _ = classify_skill_record(rec, lock_skills.get(rec.name))
+        by_domain[dom].append(folder)
+
+    by_plugin: dict[str, list[SkillRecord]] = defaultdict(list)
+    for rec in plugins:
+        by_plugin[rec.plugin_group or "_plugins"].append(rec)
+
+    lines: list[str] = [
+        "# SkillLibrary Inventory",
+        "",
+        f"Centralized skill directory: `{root}/`",
+        "",
+        "## Summary",
+        f"- **Total indexed skills (`SKILL.md`):** `{len(valid_records)}` (`{collision_count}` shadowed collisions)",
+        f"- **Personal skills:** `{len(personal)}` skills across `{len(top_level_by_folder)}` top-level folders"
+        + (f" (including `{len(nested_personal)}` nested skills)" if nested_personal else ""),
+        f"- **Plugin skills (`_plugins/`):** `{len(plugins)}` skills across `{len(by_plugin)}` plugin groups",
+        "- **Routing guide:** See `ROUTING.md` for disambiguation rules across overlapping domains.",
+        "- **Provenance lockfile:** Tracked in `skills.lock.json`.",
+        "",
+        "## Personal Skills by Domain",
+    ]
+
+    for label in CANONICAL_DOMAINS:
+        folders = sorted(by_domain.get(label, []))
+        if not folders:
+            continue
+        sample = ", ".join(f"`{name}`" for name in folders)
+        lines.append(f"- **{label} (`{len(folders)}`):** {sample}")
+
+    if nested_personal:
+        lines.extend(["", "### Nested Personal Skills"])
+        for rec in nested_personal:
+            lines.append(f"- `{rec.name}` (`{rec.rel_skill_md}`)")
+
+    lines.extend(["", "## Plugin Skills (`_plugins/`)"])
+    for pgroup in sorted(by_plugin):
+        recs = sorted(by_plugin[pgroup], key=lambda r: r.name)
+        names = ", ".join(f"`{r.name}`" for r in recs)
+        lines.append(f"- **`{pgroup}` (`{len(recs)}`):** {names}")
+
+    variants = detect_multi_plugin_variants(valid_records)
+    if variants:
+        lines.extend(["", "## Disambiguated Multi-Plugin Variants"])
+        for a, b in variants:
+            lines.append(f"- `{a.name}` (`{a.rel_dir}/`) vs `{b.name}` (`{b.rel_dir}/`)")
+
+    lines.extend(
+        [
+            "",
+            "## Management (`skillctl`)",
+            "- Initialize a library: `skillctl init --library ~/SkillLibrary`",
+            "- Migrate native harness skills safely: `skillctl migrate --dry-run` then `skillctl migrate --apply`",
+            "- Install skills (GitHub or local): `skillctl add <source>`",
+            "- Update GitHub-tracked skills: `skillctl update --all` or `skillctl update <name>`",
+            "- Remove a personal skill: `skillctl remove <name>`",
+            "- Audit catalogue health: `skillctl doctor --strict`",
+            "- Sync all metadata (`skills.lock.json`, `INVENTORY.md`, `ROUTING.md`): `skillctl sync-all`",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _extract_curated_routing_body(existing_text: str | None) -> str:
+    if not existing_text:
+        return (
+            "# SkillLibrary Domain Routing Guide\n\n"
+            "Canonical disambiguation rules when `skillrouter.search_skills` returns overlapping skills.\n"
+        )
+    if ROUTING_FENCE_BEGIN in existing_text and ROUTING_FENCE_END in existing_text:
+        before = existing_text.split(ROUTING_FENCE_BEGIN, 1)[0]
+        return before.rstrip() + "\n"
+    return existing_text.rstrip() + "\n"
+
+
+def _curated_referenced_tokens(curated_text: str) -> set[str]:
+    return set(re.findall(r"`([a-z0-9][a-z0-9_-]*)`", curated_text))
+
+
+def find_stale_routing_references(root: Path) -> list[str]:
+    """Detect skill-like backticked names in curated ROUTING.md that do not match any skill or prefix."""
+    rpath = root / "ROUTING.md"
+    if not rpath.is_file():
+        return []
+    curated = _extract_curated_routing_body(rpath.read_text(encoding="utf-8", errors="replace"))
+    records, _ = scan_library(root)
+    valid_names = {r.name for r in records if r.valid}
+    plugin_groups = {r.plugin_group for r in records if r.valid and r.plugin_group}
+
+    # Extract backticked tokens specifically inside Markdown table cells (exclude tool/CLI prose tokens)
+    non_skill_literals = {
+        "ffprobe", "ffmpeg", "glb", "fbx", "usd", "chemistry", "scientific-literature",
+        "google-developer-knowledge", "google-cloud-developer", "make.sh",
+    }
+    stale: list[str] = []
+    for line in curated.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        for tok in re.findall(r"`([a-z0-9][a-z0-9_*-]*)`", line):
+            if tok in non_skill_literals or tok in valid_names or tok in plugin_groups:
+                continue
+            if tok.endswith("-*"):
+                pref = tok[:-1]
+                if any(n.startswith(pref) for n in valid_names):
+                    continue
+            if any(n.startswith(tok + "-") for n in valid_names):
+                continue
+            if tok.startswith("-"):
+                continue
+            # Flag hyphenated skill-shaped identifiers missing from disk
+            if "-" in tok:
+                stale.append(tok)
+    return sorted(set(stale))
+
+
+def generate_routing_markdown(root: Path) -> str:
+    """Preserve curated ROUTING.md rules outside fence while auto-syncing the managed Domain & Delta Index."""
+    root = root.expanduser().resolve()
+    rpath = root / "ROUTING.md"
+    existing = rpath.read_text(encoding="utf-8") if rpath.is_file() else None
+    curated = _extract_curated_routing_body(existing)
+
+    records, _ = scan_library(root)
+    valid = [r for r in records if r.valid]
+    lock_skills = load_lockfile(root).get("skills", {})
+
+    # Check which personal skills are already covered in curated tables (exact name or prefix wildcard `foo-*`)
+    curated_exact = _curated_referenced_tokens(curated)
+    curated_wildcards = tuple(
+        m[:-1] for m in re.findall(r"`([a-z0-9][a-z0-9_-]*-\*)`", curated)
+    )
+
+    def is_curated(skill_name: str) -> bool:
+        if skill_name in curated_exact:
+            return True
+        return any(skill_name.startswith(pref) for pref in curated_wildcards)
+
+    personal = [r for r in valid if r.scope == "personal"]
+    by_domain: dict[str, list[SkillRecord]] = defaultdict(list)
+    for rec in personal:
+        dom, _ = classify_skill_record(rec, lock_skills.get(rec.name))
+        by_domain[dom].append(rec)
+
+    managed: list[str] = [
+        ROUTING_FENCE_BEGIN,
+        "",
+        "---",
+        "",
+        "## Auto-Synced Domain & Skill Index (`skillctl`)",
+        "",
+        "> Automatically maintained by `skillctl` on `add` / `update` / `remove` / `sync-all`. Edit sections above this block for custom disambiguation rules.",
+        "",
+        "| Domain | Indexed | Additional Auto-Indexed Skills (Not Listed Above) |",
+        "|---|---:|---|",
+    ]
+
+    for dom in CANONICAL_DOMAINS:
+        recs = sorted(by_domain.get(dom, []), key=lambda r: r.name)
+        if not recs:
+            continue
+        uncurated = [r.name for r in recs if not is_curated(r.name)]
+        if not uncurated:
+            delta_cell = "_All skills covered in curated tables_"
+        else:
+            shown = ", ".join(f"`{n}`" for n in uncurated)
+            delta_cell = shown
+        managed.append(f"| **{dom}** | `{len(recs)}` | {delta_cell} |")
+
+    variants = detect_multi_plugin_variants(valid)
+    if variants:
+        managed.extend(
+            [
+                "",
+                "### Auto-Detected Multi-Plugin & Scope Variants",
+                "",
+            ]
+        )
+        for a, b in variants:
+            managed.append(f"- `{a.name}` (`{a.rel_dir}/`) ↔ `{b.name}` (`{b.rel_dir}/`)")
+
+    managed.append("")
+    managed.append(ROUTING_FENCE_END)
+    return curated.rstrip() + "\n\n" + "\n".join(managed) + "\n"
+
+
+def write_inventory(root: Path) -> bool:
+    inv_path = root / "INVENTORY.md"
+    expected = generate_inventory_markdown(root)
+    current = inv_path.read_text(encoding="utf-8") if inv_path.is_file() else None
+    if current != expected:
+        atomic_write_text(inv_path, expected)
+        return True
+    return False
+
+
+def write_routing(root: Path) -> bool:
+    rpath = root / "ROUTING.md"
+    expected = generate_routing_markdown(root)
+    current = rpath.read_text(encoding="utf-8") if rpath.is_file() else None
+    if current != expected:
+        atomic_write_text(rpath, expected)
+        return True
+    return False
+
+
+def sync_metadata_files(
+    root: Path,
+    overrides: dict[str, dict[str, Any]] | None = None,
+    take_backup: bool = True,
+) -> dict[str, bool]:
+    root = root.expanduser().resolve()
+    if take_backup and root.exists():
+        create_backup_snapshot(root, "sync-metadata")
+    lock_updated = write_lockfile(root, overrides=overrides)
+    inv_updated = write_inventory(root)
+    rout_updated = write_routing(root)
+    return {"lockfile": lock_updated, "inventory": inv_updated, "routing": rout_updated}
+
+
+# ---------------------------------------------------------------------------
+# GitHub / Source Discovery & Safe Stage-Then-Swap Installer
+# ---------------------------------------------------------------------------
+
+def discover_skills(search_root: Path) -> list[tuple[str, Path]]:
+    """Find skill directories under search_root, skipping ignored directories."""
+    if is_ignored_directory(search_root.name):
+        return []
+    if (search_root / "SKILL.md").is_file() and not (search_root / "SKILL.md").is_symlink():
+        return [(parse_skill_name(search_root), search_root)]
+
+    found: dict[str, Path] = {}
+    for dirpath, dirnames, filenames in os.walk(search_root):
+        dirnames[:] = sorted(d for d in dirnames if not is_ignored_directory(d) and d != "_tools")
+        if "SKILL.md" in filenames:
+            sdir = Path(dirpath)
+            if (sdir / "SKILL.md").is_symlink():
+                continue
+            name = parse_skill_name(sdir)
+            if name in found and found[name] != sdir:
+                print(
+                    f"warning: duplicate skill name '{name}' in source ({sdir} vs {found[name]}); keeping first",
+                    file=sys.stderr,
+                )
+            else:
+                found[name] = sdir
+            dirnames[:] = [d for d in dirnames if d == "skills"]
+    return sorted(found.items(), key=lambda item: item[0])
+
+
+def parse_github_source(source: str) -> tuple[str, str | None, str | None, str | None]:
+    """Return (clone_url, branch, subpath, skill_hint) or raise ValueError."""
+    skill_hint = None
+    src = source.strip()
+
+    if not src.startswith(("http://", "https://", "git@")) and "@" in src:
+        repo_part, skill_hint = src.split("@", 1)
+        src = repo_part
+
+    m = re.match(
+        r"^https?://github\.com/([^/]+)/([^/#?]+?)(?:\.git)?(?:/tree/([^/]+)(?:/(.+))?)?/?$",
+        src,
+    )
+    if m:
+        owner, repo, branch, subpath = m.groups()
+        return f"https://github.com/{owner}/{repo}.git", branch, subpath, skill_hint
+
+    if src.startswith("git@github.com:"):
+        tail = src[len("git@github.com:") :].rstrip("/")
+        if tail.endswith(".git"):
+            tail = tail[:-4]
+        parts = tail.split("/")
+        if len(parts) >= 2:
+            owner, repo = parts[0], parts[1]
+            subpath = "/".join(parts[2:]) if len(parts) > 2 else None
+            return f"git@github.com:{owner}/{repo}.git", None, subpath, skill_hint
+
+    m2 = re.match(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/(.+))?$", src)
+    if m2:
+        owner, repo, subpath = m2.groups()
+        return f"https://github.com/{owner}/{repo}.git", None, subpath, skill_hint
+
+    raise ValueError(f"Unsupported source format: {source}")
+
+
+def safe_target_name(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-")
+    if not cleaned or cleaned in {".", ".."} or cleaned.startswith("_"):
+        raise ValueError(f"Invalid target skill name: {name!r}")
+    return cleaned
+
+
+def ignore_junk(_dir: str, names: list[str]) -> list[str]:
+    return [
+        n
+        for n in names
+        if n in IGNORE_DIRS
+        or n in IGNORE_FILES
+        or n.endswith(".egg-info")
+        or n.endswith((".pyc", ".pyo"))
+    ]
+
+
+def validate_candidate_skill_dir(src_dir: Path, allow_large_files: bool = False) -> tuple[str, str]:
+    smd = src_dir / "SKILL.md"
+    if smd.is_symlink():
+        raise ValueError(f"Symlinked SKILL.md is not allowed in {src_dir}")
+    if not smd.is_file():
+        raise ValueError(f"Missing SKILL.md in {src_dir}")
+    try:
+        raw_txt = smd.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"SKILL.md is not valid UTF-8 in {src_dir}") from exc
+
+    ok, fm = parse_frontmatter(raw_txt)
+    if not ok:
+        raise ValueError(f"{fm.get('_parse_error', 'Missing YAML frontmatter')} in {smd}")
+    name = fm.get("name", "").strip()
+    desc = fm.get("description", "").strip()
+    if not name:
+        raise ValueError(f"Missing 'name' in frontmatter of {smd}")
+    if not desc:
+        raise ValueError(f"Missing 'description' in frontmatter of {smd}")
+
+    # Security & bloat check across candidate tree before mutating library
+    resolved_src = src_dir.resolve()
+    for dirpath, dirnames, filenames in os.walk(src_dir):
+        dirnames[:] = [d for d in dirnames if not is_ignored_directory(d)]
+        dpath = Path(dirpath)
+        for entry_name in list(dirnames) + filenames:
+            ep = dpath / entry_name
+            if ep.is_symlink():
+                if not ep.exists():
+                    raise ValueError(f"Broken symlink inside candidate skill: {ep.relative_to(src_dir)}")
+                if not ep.resolve().is_relative_to(resolved_src):
+                    raise ValueError(
+                        f"External symlink escaping skill directory is prohibited: {ep.relative_to(src_dir)}"
+                    )
+        for fn in filenames:
+            if fn in IGNORE_FILES or fn.endswith((".pyc", ".pyo")):
+                continue
+            fpath = dpath / fn
+            if not fpath.is_symlink() and fpath.is_file() and not allow_large_files:
+                sz = fpath.stat().st_size
+                if sz > MAX_SINGLE_FILE_BYTES:
+                    raise ValueError(
+                        f"File '{fpath.relative_to(src_dir)}' ({sz / 1024 / 1024:.2f} MB) exceeds 25 MB limit "
+                        "(pass --allow-large-files to override)"
+                    )
+    return name, desc
+
+
+def git_head_info(repo_dir: Path) -> tuple[str | None, str | None]:
+    sha_res = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    sha = sha_res.stdout.strip() if sha_res.returncode == 0 else None
+    br_res = subprocess.run(
+        ["git", "-C", str(repo_dir), "symbolic-ref", "--short", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    br = br_res.stdout.strip() if br_res.returncode == 0 else None
+    return sha, br
+
+
+def stage_and_swap_skill_dir(src_dir: Path, dest: Path) -> None:
+    """Copy candidate into sibling temp dir (preserving intra-skill symlinks safely), then swap atomically."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stage_parent = Path(tempfile.mkdtemp(prefix=f".stage-{dest.name}-", dir=str(dest.parent)))
+    staged = stage_parent / dest.name
+    old_backup: Path | None = None
+    try:
+        shutil.copytree(src_dir, staged, ignore=ignore_junk, symlinks=True)
+        if dest.exists():
+            old_backup = stage_parent / f"{dest.name}.old"
+            os.replace(dest, old_backup)
+        os.replace(staged, dest)
+    except Exception:
+        if old_backup is not None and old_backup.exists() and not dest.exists():
+            os.replace(old_backup, dest)
+        raise
+    finally:
+        shutil.rmtree(stage_parent, ignore_errors=True)
+
+
+def install_skill_dir(src_dir: Path, root: Path, target_folder: str, force: bool, dry_run: bool) -> Path:
+    dest = root / safe_target_name(target_folder)
+    if dest.exists() and not force:
+        raise FileExistsError(f"Skill already exists at {dest} (re-run with --force to replace)")
+    if not dry_run:
+        root.mkdir(parents=True, exist_ok=True)
+        stage_and_swap_skill_dir(src_dir, dest)
+    return dest
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Handlers
+# ---------------------------------------------------------------------------
+
+def cmd_add(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    local_path = Path(args.source).expanduser()
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+
+    source_type = "local"
+    clone_url: str | None = None
+    branch: str | None = None
+    subpath: str | None = None
+    commit_sha: str | None = None
+    repo_dir: Path | None = None
+
+    try:
+        if local_path.exists():
+            search_root = local_path.resolve()
+            skill_hint = None
+        else:
+            source_type = "github"
+            clone_url, branch, subpath, skill_hint = parse_github_source(args.source)
+            tmp_ctx = tempfile.TemporaryDirectory(prefix="skillctl-add-")
+            repo_dir = Path(tmp_ctx.name) / "repo"
+            cmd = ["git", "clone", "--depth", "1"]
+            if branch:
+                cmd += ["--branch", branch]
+            cmd += [clone_url, str(repo_dir)]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                print(f"error: git clone failed:\n{res.stderr.strip()}", file=sys.stderr)
+                return 1
+            commit_sha, detected_branch = git_head_info(repo_dir)
+            if not branch:
+                branch = detected_branch
+            if subpath:
+                cand_sub = (repo_dir / subpath).resolve()
+                if not cand_sub.is_relative_to(repo_dir.resolve()) or not cand_sub.exists():
+                    print(f"error: invalid or missing subpath in repo: {subpath}", file=sys.stderr)
+                    return 1
+                search_root = cand_sub
+            else:
+                search_root = repo_dir
+
+        discovered = discover_skills(search_root)
+        if not discovered:
+            print(f"error: no SKILL.md found under {args.source}", file=sys.stderr)
+            return 1
+
+        if args.list:
+            for name, sdir in discovered:
+                print(f"{name}\t{sdir}")
+            return 0
+
+        wanted: list[str] = []
+        for item in args.skill:
+            wanted.extend([s.strip() for s in item.split(",") if s.strip()])
+        if skill_hint and skill_hint not in wanted:
+            wanted.append(skill_hint)
+
+        if wanted:
+            by_name = {n: p for n, p in discovered}
+            by_dir = {p.name: (n, p) for n, p in discovered}
+            selected: list[tuple[str, Path]] = []
+            for w in wanted:
+                if w in by_name:
+                    selected.append((w, by_name[w]))
+                elif w in by_dir:
+                    selected.append(by_dir[w])
+                else:
+                    avail = ", ".join(n for n, _ in discovered)
+                    print(f"error: skill '{w}' not found. Available: {avail}", file=sys.stderr)
+                    return 1
+        elif len(discovered) == 1 or args.all:
+            selected = discovered
+        else:
+            print("Multiple skills found. Pass --skill <name> or --all:", file=sys.stderr)
+            for name, _ in discovered:
+                print(f"  - {name}", file=sys.stderr)
+            return 2
+
+        if args.name and len(selected) != 1:
+            print("error: --name can only be used when installing a single skill", file=sys.stderr)
+            return 2
+
+        existing_records, _ = scan_library(root) if root.exists() else ([], [])
+        existing_by_name = {r.name: r for r in existing_records if r.valid}
+
+        # Pass 1: Pre-validate entire batch BEFORE mutating disk
+        install_plan: list[tuple[str, str, Path]] = []
+        batch_names: dict[str, str] = {}
+        batch_folders: set[str] = set()
+        allow_large = bool(getattr(args, "allow_large_files", False))
+
+        for disc_name, sdir in selected:
+            fm_name, _ = validate_candidate_skill_dir(sdir, allow_large_files=allow_large)
+            target_folder = safe_target_name(args.name if args.name else disc_name)
+            dest = root / target_folder
+
+            if target_folder in batch_folders:
+                print(f"error: duplicate destination folder '{target_folder}' in install batch", file=sys.stderr)
+                return 1
+            if fm_name in batch_names and not args.allow_collision:
+                print(
+                    f"error: duplicate skill name '{fm_name}' within install batch "
+                    f"('{target_folder}' vs '{batch_names[fm_name]}')",
+                    file=sys.stderr,
+                )
+                return 1
+            if fm_name in existing_by_name:
+                existing_rec = existing_by_name[fm_name]
+                if existing_rec.rel_dir != target_folder and not args.allow_collision:
+                    print(
+                        f"error: skill name '{fm_name}' collides with existing skill at "
+                        f"'{existing_rec.rel_skill_md}' (pass --allow-collision to override)",
+                        file=sys.stderr,
+                    )
+                    return 1
+            if dest.exists() and not args.force:
+                raise FileExistsError(f"Skill already exists at {dest} (re-run with --force to replace)")
+
+            batch_names[fm_name] = target_folder
+            batch_folders.add(target_folder)
+            install_plan.append((fm_name, target_folder, sdir))
+
+        # Pass 2: Take backup once and install atomically
+        if not args.dry_run and root.exists():
+            replaced = [tf for _, tf, _ in install_plan if (root / tf).exists()]
+            create_backup_snapshot(root, "add", rel_paths=replaced)
+
+        overrides: dict[str, dict[str, Any]] = {}
+        for fm_name, target_folder, sdir in install_plan:
+            dest = install_skill_dir(
+                sdir,
+                root=root,
+                target_folder=target_folder,
+                force=args.force,
+                dry_run=args.dry_run,
+            )
+            prefix = "[dry-run] would install" if args.dry_run else "installed"
+            print(f"{prefix}: {target_folder} -> {dest}")
+
+            rel_subpath = subpath
+            if repo_dir is not None:
+                rel_in_repo = sdir.relative_to(repo_dir).as_posix()
+                rel_subpath = None if rel_in_repo == "." else rel_in_repo
+
+            overrides[fm_name] = {
+                "source_type": source_type,
+                "source": str(local_path.resolve()) if source_type == "local" else args.source,
+                "repo_url": clone_url,
+                "branch": branch,
+                "subpath": rel_subpath,
+                "commit_sha": commit_sha,
+                "updated_at": utc_now_iso(),
+            }
+
+        if not args.dry_run:
+            sync_metadata_files(root, overrides=overrides, take_backup=False)
+
+        return 0
+    except Exception as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    records, _ = scan_library(root)
+    target: SkillRecord | None = None
+    for rec in records:
+        if rec.name == args.name or rec.rel_dir == args.name:
+            target = rec
+            break
+
+    if target is None:
+        print(f"error: skill '{args.name}' not found in {root}", file=sys.stderr)
+        return 1
+
+    if target.scope == "plugin" and not args.allow_plugin:
+        print(
+            f"error: '{target.name}' is inside _plugins/ ({target.rel_dir}); "
+            "pass --allow-plugin to remove it",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.dry_run:
+        print(f"[dry-run] would remove: {target.name} ({target.skill_dir})")
+        return 0
+
+    create_backup_snapshot(root, f"remove-{target.name}", rel_paths=[target.rel_dir])
+    shutil.rmtree(target.skill_dir)
+    sync_metadata_files(root, take_backup=False)
+    print(f"removed: {target.name} ({target.rel_dir})")
+    stale_refs = find_stale_routing_references(root)
+    if target.name in stale_refs:
+        print(
+            f"note: '{target.name}' is still referenced in a curated table of ROUTING.md; update that row when ready.",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    lock = load_lockfile(root)
+    skills_map: dict[str, Any] = lock.get("skills", {})
+
+    if not args.names and not args.all:
+        print("error: specify skill name(s) or --all", file=sys.stderr)
+        return 2
+
+    if args.all:
+        targets = [
+            name
+            for name, meta in sorted(skills_map.items())
+            if meta.get("source_type") == "github" and meta.get("repo_url")
+        ]
+        if not targets:
+            print("No GitHub-tracked skills in skills.lock.json to update.")
+            return 0
+    else:
+        targets = []
+        for n in args.names:
+            if n not in skills_map:
+                print(f"error: skill '{n}' not found in skills.lock.json", file=sys.stderr)
+                return 1
+            meta = skills_map[n]
+            if meta.get("source_type") != "github" or not meta.get("repo_url"):
+                print(
+                    f"error: skill '{n}' has source_type='{meta.get('source_type')}' (no GitHub repo_url recorded)",
+                    file=sys.stderr,
+                )
+                return 1
+            targets.append(n)
+
+    by_repo: dict[tuple[str, str | None], list[str]] = defaultdict(list)
+    for name in targets:
+        meta = skills_map[name]
+        by_repo[(meta["repo_url"], meta.get("branch"))].append(name)
+
+    existing_records, _ = scan_library(root)
+    existing_by_name = {r.name: r for r in existing_records if r.valid}
+
+    overrides: dict[str, dict[str, Any]] = {}
+    updated_count = 0
+    backed_up = False
+    allow_large = bool(getattr(args, "allow_large_files", False))
+
+    try:
+        for (repo_url, branch), skill_names in by_repo.items():
+            with tempfile.TemporaryDirectory(prefix="skillctl-upd-") as tmp:
+                repo_dir = Path(tmp) / "repo"
+                cmd = ["git", "clone", "--depth", "1"]
+                if branch:
+                    cmd += ["--branch", branch]
+                cmd += [repo_url, str(repo_dir)]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                if res.returncode != 0:
+                    print(f"error: failed cloning {repo_url}:\n{res.stderr.strip()}", file=sys.stderr)
+                    return 1
+                latest_sha, detected_branch = git_head_info(repo_dir)
+                eff_branch = branch or detected_branch
+
+                for name in skill_names:
+                    meta = skills_map[name]
+                    old_sha = meta.get("commit_sha")
+                    subpath = meta.get("subpath")
+                    if subpath:
+                        src_dir = (repo_dir / subpath).resolve()
+                        if not src_dir.is_relative_to(repo_dir.resolve()):
+                            print(f"error: unsafe subpath in lockfile for {name}: {subpath}", file=sys.stderr)
+                            return 1
+                    else:
+                        src_dir = repo_dir
+
+                    if not (src_dir / "SKILL.md").is_file():
+                        print(f"error: SKILL.md missing in upstream {repo_url} ({subpath or '.'})", file=sys.stderr)
+                        return 1
+
+                    rel_target = meta["path"]
+                    dest = (root / rel_target).resolve()
+                    if not dest.is_relative_to(root) or dest == root:
+                        print(f"error: unsafe target path in lockfile for {name}: {rel_target}", file=sys.stderr)
+                        return 1
+
+                    local_drifted = (
+                        not dest.is_dir()
+                        or (meta.get("content_sha256") and compute_dir_sha256(dest) != meta.get("content_sha256"))
+                    )
+                    if not getattr(args, "force", False) and not local_drifted and old_sha and latest_sha and old_sha == latest_sha:
+                        print(f"up-to-date: {name} ({latest_sha[:8]})")
+                        continue
+
+                    if args.dry_run:
+                        print(f"[dry-run] would update: {name} ({(old_sha or 'none')[:8]} -> {(latest_sha or 'unknown')[:8]})")
+                        continue
+
+                    fm_name, _ = validate_candidate_skill_dir(src_dir, allow_large_files=allow_large)
+                    if fm_name != name and fm_name in existing_by_name and existing_by_name[fm_name].rel_dir != rel_target:
+                        print(
+                            f"error: upstream renamed '{name}' to '{fm_name}', colliding with "
+                            f"'{existing_by_name[fm_name].rel_skill_md}'",
+                            file=sys.stderr,
+                        )
+                        return 1
+
+                    if not backed_up:
+                        rel_backup_targets = [skills_map[n]["path"] for n in targets if "path" in skills_map[n]]
+                        create_backup_snapshot(root, "update", rel_paths=rel_backup_targets)
+                        backed_up = True
+
+                    stage_and_swap_skill_dir(src_dir, dest)
+                    updated_count += 1
+                    overrides[fm_name] = {
+                        "source_type": "github",
+                        "source": meta.get("source") or repo_url,
+                        "repo_url": repo_url,
+                        "branch": eff_branch,
+                        "subpath": subpath,
+                        "commit_sha": latest_sha,
+                        "updated_at": utc_now_iso(),
+                    }
+                    print(f"updated: {name} -> {(latest_sha or 'unknown')[:8]}")
+        return 0
+    finally:
+        if updated_count > 0 and not args.dry_run:
+            sync_metadata_files(root, overrides=overrides, take_backup=False)
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    records, _ = scan_library(root)
+    lock_skills = load_lockfile(root).get("skills", {})
+    if args.scope != "all":
+        records = [r for r in records if r.scope == args.scope]
+
+    invalid_records = [r for r in records if not r.valid]
+    if args.json:
+        payload = []
+        for r in records:
+            dom, _ = classify_skill_record(r, lock_skills.get(r.name))
+            payload.append(
+                {
+                    "name": r.name,
+                    "scope": r.scope,
+                    "domain": dom,
+                    "plugin_group": r.plugin_group,
+                    "path": r.rel_dir,
+                    "lines": r.line_count,
+                    "chars": r.char_count,
+                    "valid": r.valid,
+                    "error": r.error,
+                }
+            )
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for r in records:
+            if r.valid:
+                print(f"{r.name}\t{r.scope}\t{r.rel_dir}")
+            else:
+                print(f"{r.name}\tINVALID\t{r.rel_dir}\t{r.error}")
+        if invalid_records:
+            print(
+                f"warning: {len(invalid_records)} invalid skill(s) detected; run 'skillctl doctor' for details",
+                file=sys.stderr,
+            )
+    return 0
+
+
+def cmd_sync_lock(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    lpath = lockfile_path(root)
+    existing = load_lockfile(root)
+    _, changed = build_synced_lockfile(root, existing=existing)
+    if args.check:
+        if not lpath.is_file() or changed:
+            print("skills.lock.json is out of sync with disk.", file=sys.stderr)
+            return 1
+        print("skills.lock.json is in sync.")
+        return 0
+
+    if changed or not lpath.is_file():
+        create_backup_snapshot(root, "sync-lock")
+    wrote = write_lockfile(root)
+    print("updated skills.lock.json" if wrote else "skills.lock.json already up to date")
+    return 0
+
+
+def cmd_sync_inventory(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    inv_path = root / "INVENTORY.md"
+    expected = generate_inventory_markdown(root)
+    current = inv_path.read_text(encoding="utf-8") if inv_path.is_file() else None
+
+    if args.check:
+        if current != expected:
+            print("INVENTORY.md is out of sync with disk.", file=sys.stderr)
+            return 1
+        print("INVENTORY.md is in sync.")
+        return 0
+
+    if current != expected:
+        create_backup_snapshot(root, "sync-inventory")
+        atomic_write_text(inv_path, expected)
+        print("updated INVENTORY.md")
+    else:
+        print("INVENTORY.md already up to date")
+    return 0
+
+
+def cmd_sync_routing(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    rpath = root / "ROUTING.md"
+    expected = generate_routing_markdown(root)
+    current = rpath.read_text(encoding="utf-8") if rpath.is_file() else None
+
+    if args.check:
+        if current != expected:
+            print("ROUTING.md is out of sync with disk.", file=sys.stderr)
+            return 1
+        print("ROUTING.md is in sync.")
+        return 0
+
+    if current != expected:
+        create_backup_snapshot(root, "sync-routing")
+        atomic_write_text(rpath, expected)
+        print("updated ROUTING.md")
+    else:
+        print("ROUTING.md already up to date")
+    return 0
+
+
+def cmd_sync_all(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    if args.check:
+        rc = 0
+        for sub_fn in (cmd_sync_lock, cmd_sync_inventory, cmd_sync_routing):
+            if sub_fn(args) != 0:
+                rc = 1
+        return rc
+    res = sync_metadata_files(root, take_backup=True)
+    changed = [k for k, v in res.items() if v]
+    print(f"synced metadata ({', '.join(changed) if changed else 'already up to date'})")
+    return 0
+
+
+def cmd_approve_file(args: argparse.Namespace) -> int:
+    """Pin an approved >25MB media/baseline file by exact byte size + SHA-256 in skills.lock.json."""
+    root = Path(args.root).expanduser().resolve()
+    fpath = (root / args.rel_path).resolve()
+    if not fpath.is_relative_to(root) or not fpath.is_file() or fpath.is_symlink():
+        print(f"error: '{args.rel_path}' must be an existing regular file inside {root}", file=sys.stderr)
+        return 1
+    rel_norm = fpath.relative_to(root).as_posix()
+    sz = fpath.stat().st_size
+    digest = compute_file_sha256(fpath)
+
+    create_backup_snapshot(root, "approve-file")
+    lock = load_lockfile(root)
+    ack = dict(lock.get("acknowledged_large_files") or {})
+    ack[rel_norm] = {
+        "size_bytes": sz,
+        "sha256": digest,
+        "reason": args.reason.strip() or "User-approved large asset",
+        "approved_at": utc_now_iso(),
+    }
+    lock["acknowledged_large_files"] = dict(sorted(ack.items()))
+    doc, _ = build_synced_lockfile(root, existing=lock)
+    atomic_write_text(lockfile_path(root), json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    print(f"approved large file: {rel_norm} ({sz} bytes, sha256={digest[:12]}…)")
+    return 0
+
+
+def cmd_backups(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    broot = state_backup_root(root)
+    snaps = sorted(
+        (d for d in broot.iterdir() if d.is_dir() and (d / "manifest.json").is_file()),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    if args.backups_action == "list":
+        if not snaps:
+            print("No backups recorded yet.")
+            return 0
+        for s in snaps:
+            mf = json.loads((s / "manifest.json").read_text(encoding="utf-8"))
+            print(f"{mf['snapshot_id']}\t{mf['operation']}\titems={len(mf.get('items', []))}")
+        return 0
+
+    if args.backups_action == "restore":
+        if not snaps:
+            print("error: no backup snapshots available to restore", file=sys.stderr)
+            return 1
+        target_snap = snaps[0] if args.snapshot == "latest" else (broot / args.snapshot)
+        if not (target_snap / "manifest.json").is_file():
+            print(f"error: backup snapshot '{args.snapshot}' not found in {broot}", file=sys.stderr)
+            return 1
+        mf = json.loads((target_snap / "manifest.json").read_text(encoding="utf-8"))
+        files_dir = target_snap / "files"
+        for item in mf.get("items", []):
+            rel = item["path"]
+            src = files_dir / rel
+            dst = (root / rel).resolve()
+            if not dst.is_relative_to(root):
+                continue
+            if item["kind"] == "file" and src.is_file():
+                atomic_write_text(dst, src.read_text(encoding="utf-8"))
+            elif item["kind"] == "dir" and src.is_dir():
+                stage_and_swap_skill_dir(src, dst)
+        print(f"restored snapshot: {mf['snapshot_id']}")
+        return 0
+    return 1
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    removed_dirs = 0
+    removed_files = 0
+    failures = 0
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        if ".git" in Path(dirpath).parts:
+            continue
+        dpath = Path(dirpath)
+        for fn in filenames:
+            if fn in IGNORE_FILES or fn.endswith((".pyc", ".pyo")):
+                fpath = dpath / fn
+                if args.dry_run:
+                    print(f"[dry-run] would remove file: {fpath.relative_to(root)}")
+                    removed_files += 1
+                else:
+                    try:
+                        fpath.unlink(missing_ok=True)
+                        removed_files += 1
+                    except OSError as exc:
+                        print(f"error: failed removing {fpath}: {exc}", file=sys.stderr)
+                        failures += 1
+        if dpath.name == "__pycache__":
+            if args.dry_run:
+                print(f"[dry-run] would remove dir: {dpath.relative_to(root)}")
+                removed_dirs += 1
+            else:
+                try:
+                    shutil.rmtree(dpath)
+                    removed_dirs += 1
+                except OSError as exc:
+                    print(f"error: failed removing {dpath}: {exc}", file=sys.stderr)
+                    failures += 1
+    print(f"cleaned: {removed_dirs} __pycache__ dirs, {removed_files} clutter files")
+    return 1 if failures else 0
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    root = Path(args.root).expanduser().resolve()
+    records, fm_errors = scan_library(root)
+    lock_data = load_lockfile(root)
+    ack_large: dict[str, Any] = (
+        lock_data.get("acknowledged_large_files")
+        if isinstance(lock_data.get("acknowledged_large_files"), dict)
+        else {}
+    )
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    approved_large_ok: list[str] = []
+
+    # 1. Frontmatter errors
+    for rel_smd, msg in fm_errors:
+        errors.append(f"frontmatter: {rel_smd}: {msg}")
+
+    # 2. Duplicate / shadowed names
+    by_name: dict[str, list[str]] = defaultdict(list)
+    for rec in records:
+        if rec.valid:
+            by_name[rec.name].append(rec.rel_skill_md)
+    duplicates = {k: v for k, v in sorted(by_name.items()) if len(v) > 1}
+    for name, paths in duplicates.items():
+        errors.append(f"duplicate_name: '{name}' in {paths}")
+
+    # 3. Broken relative links
+    broken_links = find_broken_relative_links(records, root=root)
+    for rel_smd, target in broken_links:
+        errors.append(f"broken_link: {rel_smd} -> {target}")
+
+    # 4. Clutter, broken symlinks & >25MB single-file checks (with SHA-256 pinned approvals)
+    pycache_dirs: list[str] = []
+    clutter_files: list[str] = []
+    oversized_files: list[str] = []
+    broken_symlinks: list[str] = []
+    clutter_dirs_found: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git" and not d.endswith(".egg-info")]
+        dpath = Path(dirpath)
+        if dpath.name == "__pycache__":
+            pycache_dirs.append(dpath.relative_to(root).as_posix())
+        elif dpath != root and dpath.name in {"node_modules", ".venv", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache"}:
+            clutter_dirs_found.append(dpath.relative_to(root).as_posix())
+            dirnames[:] = []
+            continue
+
+        for dname in list(dirnames):
+            sub_dir = dpath / dname
+            if sub_dir.is_symlink() and not sub_dir.exists():
+                broken_symlinks.append(sub_dir.relative_to(root).as_posix())
+                dirnames.remove(dname)
+        for fn in filenames:
+            fpath = dpath / fn
+            rel = fpath.relative_to(root).as_posix()
+            if fpath.is_symlink():
+                if not fpath.exists():
+                    broken_symlinks.append(rel)
+                continue
+            if fn in IGNORE_FILES or fn.endswith((".pyc", ".pyo")):
+                clutter_files.append(rel)
+            if fpath.is_file():
+                try:
+                    sz = fpath.stat().st_size
+                except OSError as exc:
+                    errors.append(f"stat_error: {rel} ({exc.strerror or exc})")
+                    continue
+                if sz > MAX_SINGLE_FILE_BYTES:
+                    pin = ack_large.get(rel)
+                    if isinstance(pin, dict):
+                        expected_sz = pin.get("size_bytes")
+                        expected_sha = pin.get("sha256")
+                        actual_sha = compute_file_sha256(fpath)
+                        if expected_sz == sz and expected_sha == actual_sha:
+                            approved_large_ok.append(f"{rel} ({sz / 1024 / 1024:.2f} MB, sha256 verified)")
+                            continue
+                        errors.append(
+                            f"approved_large_file_drift: {rel} changed (expected size={expected_sz} sha256={str(expected_sha)[:12]}…, "
+                            f"got size={sz} sha256={actual_sha[:12]}…)"
+                        )
+                    else:
+                        oversized_files.append(f"{rel} ({sz / 1024 / 1024:.2f} MB)")
+
+    for pinned_rel in sorted(ack_large):
+        if not (root / pinned_rel).is_file():
+            warnings.append(f"stale_large_file_approval: {pinned_rel} no longer exists on disk")
+
+    for rel in sorted(set(broken_symlinks)):
+        errors.append(f"broken_symlink: {rel}")
+    for rel in pycache_dirs:
+        msg = f"clutter: __pycache__ directory present at {rel}"
+        (errors if args.strict else warnings).append(msg)
+    for rel in clutter_dirs_found:
+        msg = f"clutter: dev/cache directory present at {rel}"
+        (errors if args.strict else warnings).append(msg)
+    for rel in clutter_files:
+        msg = f"clutter: file present at {rel}"
+        (errors if args.strict else warnings).append(msg)
+    for item in oversized_files:
+        msg = f"large_file (>25MB): {item}"
+        (errors if args.strict else warnings).append(msg)
+
+    # 5. Token budget warnings for extra-large SKILL.md files (informational warning, non-fatal)
+    for rec in records:
+        if rec.char_count > LARGE_SKILL_MD_CHARS:
+            approx_tok = rec.char_count // 4
+            warnings.append(f"large_skill_md: {rec.rel_skill_md} (~{approx_tok} tokens)")
+
+    # 6. INVENTORY.md, skills.lock.json & ROUTING.md sync + stale reference checks
+    inv_path = root / "INVENTORY.md"
+    expected_inv = generate_inventory_markdown(root)
+    inv_in_sync = inv_path.is_file() and inv_path.read_text(encoding="utf-8") == expected_inv
+    if not inv_in_sync:
+        msg = "inventory_drift: INVENTORY.md is missing or out of sync (run 'skillctl sync-all')"
+        (errors if args.strict else warnings).append(msg)
+
+    lpath = lockfile_path(root)
+    lock_in_sync = False
+    if lpath.is_file():
+        _, lock_changed = build_synced_lockfile(root, existing=lock_data)
+        lock_in_sync = not lock_changed
+    if not lock_in_sync:
+        msg = "lockfile_drift: skills.lock.json is missing or out of sync (run 'skillctl sync-all')"
+        (errors if args.strict else warnings).append(msg)
+
+    rpath = root / "ROUTING.md"
+    expected_rout = generate_routing_markdown(root)
+    rout_in_sync = rpath.is_file() and rpath.read_text(encoding="utf-8") == expected_rout
+    if not rout_in_sync:
+        msg = "routing_drift: ROUTING.md is missing or out of sync (run 'skillctl sync-all')"
+        (errors if args.strict else warnings).append(msg)
+
+    stale_routing = find_stale_routing_references(root)
+    for sref in stale_routing:
+        msg = f"routing_stale_ref: curated ROUTING.md references missing skill '{sref}'"
+        (errors if args.strict else warnings).append(msg)
+
+    personal_count = sum(1 for r in records if r.scope == "personal")
+    plugin_count = sum(1 for r in records if r.scope == "plugin")
+    status = "ok" if not errors else "error"
+
+    report = {
+        "status": status,
+        "root": str(root),
+        "total_skills": len(records),
+        "personal_skills": personal_count,
+        "plugin_skills": plugin_count,
+        "duplicates": len(duplicates),
+        "broken_links": len(broken_links),
+        "broken_symlinks": len(set(broken_symlinks)),
+        "inventory_in_sync": inv_in_sync,
+        "lockfile_in_sync": lock_in_sync,
+        "routing_in_sync": rout_in_sync,
+        "approved_large_files": approved_large_ok,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(f"SkillLibrary Doctor [{status.upper()}]")
+        print(f"  Root:            {root}")
+        print(f"  Total skills:    {len(records)} (personal: {personal_count}, plugins: {plugin_count})")
+        print(f"  Duplicates:      {len(duplicates)}")
+        print(f"  Broken links:    {len(broken_links)}")
+        print(f"  Broken symlinks: {len(set(broken_symlinks))}")
+        print(f"  INVENTORY sync:  {'yes' if inv_in_sync else 'NO'}")
+        print(f"  Lockfile sync:   {'yes' if lock_in_sync else 'NO'}")
+        print(f"  ROUTING sync:    {'yes' if rout_in_sync else 'NO'}")
+        if approved_large_ok:
+            print(f"  Pinned >25MB OK: {len(approved_large_ok)}")
+        if warnings:
+            print(f"  Warnings ({len(warnings)}):")
+            for w in warnings:
+                print(f"    - {w}")
+        if errors:
+            print(f"  Errors ({len(errors)}):")
+            for e in errors:
+                print(f"    - {e}")
+
+    return 0 if not errors else 1
+
+
+# ---------------------------------------------------------------------------
+# Library Initialization & Safe Native-Directory Migration
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MigrateSourceItem:
+    name: str
+    description: str
+    path: Path
+    source_root: Path
+    sha256: str
+
+
+def default_migrate_sources() -> list[Path]:
+    """Return standard native harness skill directories for the current user."""
+    home = Path.home()
+    return [home / rel for rel in DEFAULT_MIGRATE_RELATIVE_SOURCES]
+
+
+def state_archive_root(custom_dir: str | None = None) -> Path:
+    if custom_dir:
+        ad = Path(custom_dir).expanduser().resolve()
+        ad.mkdir(parents=True, exist_ok=True)
+        return ad
+    base = Path(
+        os.environ.get("SKILLCTL_STATE_DIR", str(Path.home() / ".local" / "state" / "skillctl"))
+    ).expanduser()
+    aroot = base / "archives"
+    aroot.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return aroot
+
+
+def _is_system_dir_name(name: str) -> bool:
+    return name in MIGRATE_SYSTEM_DIR_NAMES or name == ".system"
+
+
+def _has_system_path_component(path: Path) -> bool:
+    return any(_is_system_dir_name(part) for part in path.parts)
+
+
+def _source_tag_for_path(source_root: Path) -> str:
+    if source_root.name.lower() == "skills" and source_root.parent.name:
+        raw = source_root.parent.name.lstrip(".")
+    else:
+        raw = source_root.name.lstrip(".")
+    tag = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    return tag or "variant"
+
+
+def _rewrite_frontmatter_name(skill_md_text: str, new_name: str) -> str:
+    """Rewrite only the YAML frontmatter 'name:' field to new_name and validate the result."""
+    clean = skill_md_text.lstrip("\ufeff").replace("\r\n", "\n")
+    m = re.match(r"^(---[ \t]*\n)(.*?)(\n---[ \t]*(?:\n|$))(.*)$", clean, re.S)
+    if not m:
+        raise ValueError("Cannot rewrite frontmatter name: missing YAML frontmatter")
+    open_delim, fm_body, close_delim, rest = m.groups()
+    updated_fm, count = re.subn(
+        r"^name:[ \t]*.*$",
+        f"name: {new_name}",
+        fm_body,
+        count=1,
+        flags=re.M,
+    )
+    if count == 0:
+        updated_fm = f"name: {new_name}\n{fm_body}"
+    updated = f"{open_delim}{updated_fm}{close_delim}{rest}"
+    ok, parsed = parse_frontmatter(updated)
+    if not ok or parsed.get("name", "").strip() != new_name:
+        raise ValueError(f"Failed verifying rewritten frontmatter name '{new_name}'")
+    return updated
+
+
+def _allocate_variant_name(
+    base_name: str,
+    source_root: Path,
+    lib_root: Path,
+    reserved_names: set[str],
+    reserved_folders: set[str],
+) -> str:
+    tag = _source_tag_for_path(source_root)
+    base_safe = safe_target_name(base_name)
+    cand = safe_target_name(f"{base_safe}-{tag}")
+    if cand not in reserved_names and cand not in reserved_folders and not (lib_root / cand).exists():
+        reserved_names.add(cand)
+        reserved_folders.add(cand)
+        return cand
+    idx = 2
+    while True:
+        cand = safe_target_name(f"{base_safe}-{tag}-{idx}")
+        if cand not in reserved_names and cand not in reserved_folders and not (lib_root / cand).exists():
+            reserved_names.add(cand)
+            reserved_folders.add(cand)
+            return cand
+        idx += 1
+
+
+def _install_variant_copy(src_dir: Path, lib_root: Path, variant_name: str) -> Path:
+    """Copy a conflicting skill into lib_root under variant_name and update its frontmatter name."""
+    dest = lib_root / safe_target_name(variant_name)
+    stage_and_swap_skill_dir(src_dir, dest)
+    smd = dest / "SKILL.md"
+    if not smd.is_file():
+        for entry in dest.iterdir():
+            if entry.is_file() and entry.name.lower() == "skill.md":
+                smd = entry
+                break
+    updated_txt = _rewrite_frontmatter_name(smd.read_text(encoding="utf-8"), variant_name)
+    atomic_write_text(smd, updated_txt)
+    return dest
+
+
+def _discover_migrate_source_root(
+    source_root: Path,
+    lib_root: Path,
+    *,
+    allow_large_files: bool = False,
+    include_bootstrap: bool = False,
+) -> tuple[
+    list[MigrateSourceItem],
+    list[str],
+    list[str],
+    list[dict[str, str]],
+    list[dict[str, str]],
+]:
+    """Scan one native skills directory while strictly excluding .system and system dirs."""
+    items: list[MigrateSourceItem] = []
+    skipped_system: list[str] = []
+    skipped_symlinks: list[str] = []
+    skipped_bootstrap: list[dict[str, str]] = []
+    invalid_sources: list[dict[str, str]] = []
+
+    if not source_root.exists() or not source_root.is_dir():
+        return items, skipped_system, skipped_symlinks, skipped_bootstrap, invalid_sources
+
+    if source_root.is_symlink():
+        skipped_symlinks.append(str(source_root))
+        return items, skipped_system, skipped_symlinks, skipped_bootstrap, invalid_sources
+
+    src_resolved = source_root.resolve()
+    if _has_system_path_component(src_resolved):
+        skipped_system.append(str(src_resolved))
+        return items, skipped_system, skipped_symlinks, skipped_bootstrap, invalid_sources
+
+    if src_resolved == lib_root or src_resolved.is_relative_to(lib_root) or lib_root.is_relative_to(src_resolved):
+        return items, skipped_system, skipped_symlinks, skipped_bootstrap, invalid_sources
+
+    for dirpath, dirnames, filenames in os.walk(src_resolved, followlinks=False):
+        dpath = Path(dirpath)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            child = dpath / d
+            if _is_system_dir_name(d):
+                skipped_system.append(str(child))
+                continue
+            if d.startswith(".") or is_ignored_directory(d):
+                continue
+            if child.is_symlink():
+                skipped_symlinks.append(str(child))
+                continue
+            child_res = child.resolve()
+            if child_res == lib_root or child_res.is_relative_to(lib_root) or lib_root.is_relative_to(child_res):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        smd_candidates = [fn for fn in filenames if fn.lower() == "skill.md"]
+        if not smd_candidates:
+            continue
+
+        smd_name = "SKILL.md" if "SKILL.md" in smd_candidates else smd_candidates[0]
+        smd = dpath / smd_name
+        # Never descend into subdirectories of a discovered skill
+        dirnames[:] = []
+
+        if smd.is_symlink():
+            skipped_symlinks.append(str(smd))
+            continue
+
+        try:
+            fm_name, fm_desc = validate_candidate_skill_dir(dpath, allow_large_files=allow_large_files)
+        except ValueError as exc:
+            invalid_sources.append(
+                {
+                    "path": str(dpath),
+                    "source_root": str(src_resolved),
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        if fm_name in PROTECTED_BOOTSTRAP_SKILLS and not include_bootstrap:
+            skipped_bootstrap.append(
+                {
+                    "name": fm_name,
+                    "path": str(dpath),
+                    "reason": "protected bootstrap skill",
+                }
+            )
+            continue
+
+        sha = compute_dir_sha256(dpath)
+        items.append(
+            MigrateSourceItem(
+                name=fm_name,
+                description=fm_desc,
+                path=dpath,
+                source_root=src_resolved,
+                sha256=sha,
+            )
+        )
+
+    return items, skipped_system, skipped_symlinks, skipped_bootstrap, invalid_sources
+
+
+def plan_migration(
+    lib_root: Path,
+    source_roots: list[Path],
+    *,
+    allow_large_files: bool = False,
+    include_bootstrap: bool = False,
+) -> dict[str, Any]:
+    """Read-only migration analysis separating unique, identical duplicates, conflicts, and .system exclusions."""
+    lib_root = lib_root.expanduser().resolve()
+
+    dest_by_name: dict[str, tuple[SkillRecord, str]] = {}
+    if lib_root.exists():
+        records, _ = scan_library(lib_root)
+        for rec in sorted(records, key=lambda r: (r.name, r.rel_dir)):
+            if rec.valid and rec.name not in dest_by_name:
+                dest_by_name[rec.name] = (rec, compute_dir_sha256(rec.skill_dir))
+
+    scanned_sources: list[str] = []
+    skipped_system: list[str] = []
+    skipped_symlinks: list[str] = []
+    skipped_bootstrap: list[dict[str, str]] = []
+    invalid_sources: list[dict[str, str]] = []
+    discovered_items: list[MigrateSourceItem] = []
+
+    seen_roots: set[Path] = set()
+    seen_item_paths: set[Path] = set()
+
+    for raw_src in source_roots:
+        expanded = raw_src.expanduser()
+        if not expanded.exists() or not expanded.is_dir():
+            continue
+        if expanded.is_symlink():
+            skipped_symlinks.append(str(expanded))
+            continue
+        resolved = expanded.resolve()
+        if resolved in seen_roots:
+            continue
+        seen_roots.add(resolved)
+        if _has_system_path_component(resolved):
+            skipped_system.append(str(resolved))
+            continue
+        if resolved == lib_root or resolved.is_relative_to(lib_root) or lib_root.is_relative_to(resolved):
+            continue
+
+        scanned_sources.append(str(resolved))
+        items, sys_sk, sym_sk, boot_sk, inv_sk = _discover_migrate_source_root(
+            resolved,
+            lib_root,
+            allow_large_files=allow_large_files,
+            include_bootstrap=include_bootstrap,
+        )
+        skipped_system.extend(sys_sk)
+        skipped_symlinks.extend(sym_sk)
+        skipped_bootstrap.extend(boot_sk)
+        invalid_sources.extend(inv_sk)
+        for item in items:
+            item_res = item.path.resolve()
+            if item_res not in seen_item_paths:
+                seen_item_paths.add(item_res)
+                discovered_items.append(item)
+
+    by_name: dict[str, list[MigrateSourceItem]] = defaultdict(list)
+    for item in discovered_items:
+        by_name[item.name].append(item)
+
+    unique_list: list[dict[str, Any]] = []
+    duplicates_list: list[dict[str, Any]] = []
+    conflicts_list: list[dict[str, Any]] = []
+
+    for name in sorted(by_name):
+        items = sorted(by_name[name], key=lambda it: str(it.path))
+        try:
+            target_folder = safe_target_name(name)
+        except ValueError as exc:
+            for it in items:
+                invalid_sources.append(
+                    {"path": str(it.path), "source_root": str(it.source_root), "error": str(exc)}
+                )
+            continue
+
+        if name in dest_by_name:
+            dest_rec, dest_sha = dest_by_name[name]
+            for it in items:
+                if it.sha256 == dest_sha:
+                    duplicates_list.append(
+                        {
+                            "name": name,
+                            "source_path": str(it.path),
+                            "source_root": str(it.source_root),
+                            "library_path": str(dest_rec.skill_dir),
+                            "sha256": it.sha256,
+                            "reason": "identical_to_library",
+                        }
+                    )
+                else:
+                    conflicts_list.append(
+                        {
+                            "name": name,
+                            "kind": "library_vs_source",
+                            "library_path": str(dest_rec.skill_dir),
+                            "library_sha256": dest_sha,
+                            "sources": [
+                                {
+                                    "path": str(it.path),
+                                    "source_root": str(it.source_root),
+                                    "sha256": it.sha256,
+                                }
+                            ],
+                        }
+                    )
+            continue
+
+        # Skill name not yet in library
+        target_path = lib_root / target_folder
+        if target_path.exists():
+            conflicts_list.append(
+                {
+                    "name": name,
+                    "kind": "folder_collision",
+                    "library_path": str(target_path),
+                    "library_sha256": compute_dir_sha256(target_path) if target_path.is_dir() else None,
+                    "sources": [
+                        {
+                            "path": str(it.path),
+                            "source_root": str(it.source_root),
+                            "sha256": it.sha256,
+                        }
+                        for it in items
+                    ],
+                }
+            )
+            continue
+
+        distinct_hashes = list(dict.fromkeys(it.sha256 for it in items))
+        if len(distinct_hashes) == 1:
+            primary = items[0]
+            unique_list.append(
+                {
+                    "name": name,
+                    "source_path": str(primary.path),
+                    "source_root": str(primary.source_root),
+                    "target_folder": target_folder,
+                    "target_path": str(target_path),
+                    "sha256": primary.sha256,
+                }
+            )
+            for dup in items[1:]:
+                duplicates_list.append(
+                    {
+                        "name": name,
+                        "source_path": str(dup.path),
+                        "source_root": str(dup.source_root),
+                        "library_path": str(target_path),
+                        "sha256": dup.sha256,
+                        "reason": "identical_across_sources",
+                    }
+                )
+        else:
+            conflicts_list.append(
+                {
+                    "name": name,
+                    "kind": "source_vs_source",
+                    "library_path": None,
+                    "library_sha256": None,
+                    "sources": [
+                        {
+                            "path": str(it.path),
+                            "source_root": str(it.source_root),
+                            "sha256": it.sha256,
+                        }
+                        for it in items
+                    ],
+                }
+            )
+
+    return {
+        "library_root": str(lib_root),
+        "library_exists": lib_root.exists(),
+        "scanned_sources": scanned_sources,
+        "skipped_system": sorted(set(skipped_system)),
+        "skipped_symlinks": sorted(set(skipped_symlinks)),
+        "skipped_bootstrap": skipped_bootstrap,
+        "invalid_sources": invalid_sources,
+        "unique": unique_list,
+        "identical_duplicates": duplicates_list,
+        "conflicts": conflicts_list,
+    }
+
+
+def create_verified_migration_archive(
+    removals: list[dict[str, Any]],
+    archive_dir: Path,
+    lib_root: Path,
+) -> Path:
+    """Pack legacy duplicate directories into a verified .tar.gz archive before any deletion."""
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    slug_hash = hashlib.sha256(str(lib_root.resolve()).encode("utf-8")).hexdigest()[:8]
+    archive_name = f"migrate-{lib_root.name}-{slug_hash}-{utc_timestamp_compact()}-{os.getpid()}.tar.gz"
+    final_path = archive_dir / archive_name
+    tmp_path = archive_dir / f".{archive_name}.tmp"
+
+    manifest_items: list[dict[str, Any]] = []
+    expected_prefixes: list[str] = []
+
+    try:
+        with tarfile.open(tmp_path, "w:gz") as tf:
+            for idx, entry in enumerate(removals, start=1):
+                src_path = Path(entry["source_path"])
+                member_root = f"items/{idx:03d}-{safe_target_name(entry['name'])}"
+                expected_prefixes.append(member_root)
+                tf.add(src_path, arcname=member_root, recursive=True)
+                manifest_items.append(
+                    {
+                        "archive_member": member_root,
+                        "name": entry["name"],
+                        "original_path": str(src_path),
+                        "source_root": entry["source_root"],
+                        "library_path": entry["library_path"],
+                        "sha256": entry["sha256"],
+                        "reason": entry["reason"],
+                    }
+                )
+
+            manifest = {
+                "schema_version": 1,
+                "created_at": utc_now_iso(),
+                "library_root": str(lib_root),
+                "item_count": len(manifest_items),
+                "items": manifest_items,
+            }
+            manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            info = tarfile.TarInfo(name="migrate-archive-manifest.json")
+            info.size = len(manifest_bytes)
+            tf.addfile(info, io.BytesIO(manifest_bytes))
+
+        # Re-open and verify compressed archive integrity before atomic commit
+        with tarfile.open(tmp_path, "r:gz") as check_tf:
+            names = set(check_tf.getnames())
+            if "migrate-archive-manifest.json" not in names:
+                raise RuntimeError("Archive verification failed: missing manifest")
+            mf_fh = check_tf.extractfile("migrate-archive-manifest.json")
+            if mf_fh is None:
+                raise RuntimeError("Archive verification failed: unreadable manifest")
+            parsed_mf = json.loads(mf_fh.read().decode("utf-8"))
+            if parsed_mf.get("item_count") != len(removals):
+                raise RuntimeError("Archive verification failed: item count mismatch")
+            for pref in expected_prefixes:
+                if pref not in names and not any(n.startswith(pref + "/") for n in names):
+                    raise RuntimeError(f"Archive verification failed: missing member '{pref}'")
+
+        os.replace(tmp_path, final_path)
+        return final_path
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _init_library_structure(lib_root: Path, *, force_gitignore: bool = False) -> dict[str, Any]:
+    """Create or refresh clean library metadata files without clobbering existing skills or curated rules."""
+    lib_root = lib_root.expanduser().resolve()
+    existed = lib_root.exists()
+    lib_root.mkdir(parents=True, exist_ok=True)
+
+    gitignore_path = lib_root / ".gitignore"
+    gitignore_created = False
+    if force_gitignore or not gitignore_path.is_file():
+        atomic_write_text(gitignore_path, LIBRARY_GITIGNORE_TEMPLATE)
+        gitignore_created = True
+
+    had_metadata = any(
+        (lib_root / fn).is_file() for fn in ("skills.lock.json", "INVENTORY.md", "ROUTING.md")
+    )
+    synced = sync_metadata_files(lib_root, take_backup=had_metadata)
+
+    return {
+        "library_root": str(lib_root),
+        "created_directory": not existed,
+        "gitignore": "written" if gitignore_created else "preserved",
+        "files": {
+            "skills.lock.json": "written" if synced["lockfile"] else "up-to-date",
+            "INVENTORY.md": "written" if synced["inventory"] else "up-to-date",
+            "ROUTING.md": "written" if synced["routing"] else "up-to-date",
+            ".gitignore": "written" if gitignore_created else "preserved",
+        },
+    }
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    target = Path(args.library or args.root).expanduser().resolve()
+    res = _init_library_structure(target, force_gitignore=bool(args.force))
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(f"Initialized SkillLibrary at: {res['library_root']}")
+        for fname, state in res["files"].items():
+            print(f"  - {fname}: {state}")
+        print(f"Next step: skillctl --root {res['library_root']} migrate --dry-run")
+    return 0
+
+
+def cmd_backup_config(args: argparse.Namespace) -> int:
+    cfg = Path(args.config_path).expanduser().resolve()
+    if not cfg.is_file():
+        print(f"error: config file not found: {cfg}", file=sys.stderr)
+        return 1
+    bak = backup_external_config(cfg)
+    if bak is None:
+        print(f"error: failed backing up {cfg}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps({"source": str(cfg), "backup": str(bak)}, indent=2, ensure_ascii=False))
+    else:
+        print(f"backed up: {cfg} -> {bak}")
+    return 0
+
+
+def _print_migration_report(report: dict[str, Any], *, prune_migrated: bool, on_conflict: str) -> None:
+    mode_label = "DRY-RUN" if report["mode"] == "dry-run" else "APPLIED"
+    print(f"SkillRouter Migration [{mode_label}]")
+    print(f"  Library root:      {report['library_root']}")
+    print(f"  Conflict policy:   {on_conflict}")
+    if report["scanned_sources"]:
+        print(f"  Scanned sources ({len(report['scanned_sources'])}):")
+        for src in report["scanned_sources"]:
+            print(f"    - {src}")
+    else:
+        print("  Scanned sources:   none found")
+
+    if report["skipped_system"]:
+        print(f"  Protected system dirs (always skipped, {len(report['skipped_system'])}):")
+        for sp in report["skipped_system"]:
+            print(f"    - {sp}")
+
+    if report["skipped_bootstrap"]:
+        print(f"  Protected bootstrap skills (skipped, {len(report['skipped_bootstrap'])}):")
+        for item in report["skipped_bootstrap"]:
+            print(f"    - {item['name']} ({item['path']})")
+
+    if report["skipped_symlinks"]:
+        print(f"  Symlinks skipped ({len(report['skipped_symlinks'])}):")
+        for sp in report["skipped_symlinks"]:
+            print(f"    - {sp}")
+
+    unique = report["unique"]
+    print(f"  Unique skills ({len(unique)}):")
+    if unique:
+        verb = "would copy" if report["mode"] == "dry-run" else "copied"
+        if prune_migrated:
+            verb += " + archive/remove legacy copy"
+        for item in unique:
+            print(f"    - {item['name']}: {verb} {item['source_path']} -> {item['target_path']} (sha256={item['sha256'][:12]})")
+    else:
+        print("    (none)")
+
+    dups = report["identical_duplicates"]
+    print(f"  Identical duplicates ({len(dups)}):")
+    if dups:
+        verb = "would archive (.tar.gz) & remove" if report["mode"] == "dry-run" else "archived (.tar.gz) & removed"
+        for item in dups:
+            print(f"    - {item['name']}: {verb} {item['source_path']} (matches {item['library_path']}, sha256={item['sha256'][:12]})")
+    else:
+        print("    (none)")
+
+    conflicts = report["conflicts"]
+    print(f"  Conflicts — same name, different content ({len(conflicts)}) [NEVER auto-deleted]:")
+    if conflicts:
+        for item in conflicts:
+            print(f"    - {item['name']} [{item['kind']}]:")
+            if item.get("library_path"):
+                lib_sha = (item.get("library_sha256") or "none")[:12]
+                print(f"        library: {item['library_path']} (sha256={lib_sha})")
+            for idx, src in enumerate(item["sources"], start=1):
+                print(f"        source#{idx}: {src['path']} (sha256={src['sha256'][:12]})")
+        if report["mode"] == "dry-run" or on_conflict == "skip":
+            print("    Resolution: pass --on-conflict keep-both (save disambiguated copy) or --on-conflict ask (interactive).")
+    else:
+        print("    (none)")
+
+    if report["invalid_sources"]:
+        print(f"  Invalid skills skipped ({len(report['invalid_sources'])}):")
+        for inv in report["invalid_sources"]:
+            print(f"    - {inv['path']}: {inv['error']}")
+
+    actions = report.get("actions_taken") or {}
+    if report["mode"] == "apply":
+        if actions.get("conflict_variants_saved"):
+            print(f"  Conflict extra copies saved ({len(actions['conflict_variants_saved'])}):")
+            for saved in actions["conflict_variants_saved"]:
+                print(f"    - {saved['original_name']} -> {saved['saved_as']} ({saved['target_path']})")
+        if actions.get("archive_path"):
+            print(f"  Safety archive (.tar.gz): {actions['archive_path']}")
+    else:
+        print("  Dry-run complete: 0 files modified. Re-run with --apply to execute.")
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    lib_root = Path(args.library or args.root).expanduser().resolve()
+    is_apply = bool(args.apply)
+    on_conflict = args.on_conflict
+    prune_migrated = bool(args.prune_migrated)
+
+    if args.source:
+        source_roots = [Path(s).expanduser() for s in args.source]
+    else:
+        source_roots = default_migrate_sources()
+
+    plan = plan_migration(
+        lib_root,
+        source_roots,
+        allow_large_files=bool(args.allow_large_files),
+        include_bootstrap=bool(args.include_bootstrap),
+    )
+
+    actions_taken: dict[str, Any] = {
+        "copied": [],
+        "archived_and_removed": [],
+        "conflict_variants_saved": [],
+        "conflicts_replaced": [],
+        "conflicts_skipped": [],
+        "archive_path": None,
+    }
+
+    if not is_apply:
+        report = {"mode": "dry-run", **plan, "actions_taken": actions_taken}
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False))
+        else:
+            _print_migration_report(report, prune_migrated=prune_migrated, on_conflict=on_conflict)
+        return 0
+
+    # --apply mode
+    had_existing_lib = lib_root.exists()
+    if not had_existing_lib:
+        lib_root.mkdir(parents=True, exist_ok=True)
+    gitignore_path = lib_root / ".gitignore"
+    if not gitignore_path.is_file():
+        atomic_write_text(gitignore_path, LIBRARY_GITIGNORE_TEMPLATE)
+
+    will_mutate_library = bool(plan["unique"]) or (bool(plan["conflicts"]) and on_conflict in {"keep-both", "ask"})
+    if had_existing_lib and will_mutate_library:
+        create_backup_snapshot(lib_root, "migrate")
+
+    overrides: dict[str, dict[str, Any]] = {}
+    existing_records, _ = scan_library(lib_root)
+    reserved_names: set[str] = {r.name for r in existing_records if r.valid}
+    reserved_folders: set[str] = {p.name for p in lib_root.iterdir()} if lib_root.exists() else set()
+
+    # 1. Copy unique skills into the central library
+    verified_unique_for_prune: list[dict[str, Any]] = []
+    for item in plan["unique"]:
+        src_dir = Path(item["source_path"])
+        target_folder = item["target_folder"]
+        dest = lib_root / target_folder
+        if dest.exists():
+            # Defensive guard: never overwrite an unexpectedly appearing folder
+            actions_taken["conflicts_skipped"].append(item["name"])
+            continue
+        stage_and_swap_skill_dir(src_dir, dest)
+        copied_sha = compute_dir_sha256(dest)
+        if copied_sha != item["sha256"]:
+            raise RuntimeError(
+                f"Post-copy SHA-256 mismatch for '{item['name']}': expected {item['sha256']}, got {copied_sha}"
+            )
+        reserved_names.add(item["name"])
+        reserved_folders.add(target_folder)
+        overrides[item["name"]] = {
+            "source_type": "migrated",
+            "source": str(src_dir),
+            "repo_url": None,
+            "branch": None,
+            "subpath": None,
+            "commit_sha": None,
+            "updated_at": utc_now_iso(),
+        }
+        actions_taken["copied"].append(
+            {
+                "name": item["name"],
+                "source_path": str(src_dir),
+                "target_path": str(dest),
+                "sha256": copied_sha,
+            }
+        )
+        if prune_migrated:
+            verified_unique_for_prune.append(
+                {
+                    "name": item["name"],
+                    "source_path": str(src_dir),
+                    "source_root": item["source_root"],
+                    "library_path": str(dest),
+                    "sha256": copied_sha,
+                    "reason": "migrated_unique_pruned",
+                }
+            )
+
+    # 2. Handle conflicts safely (NEVER auto-delete legacy conflicting directories)
+    for conflict in plan["conflicts"]:
+        cname = conflict["name"]
+        kind = conflict["kind"]
+        sources = conflict["sources"]
+
+        if on_conflict == "skip":
+            actions_taken["conflicts_skipped"].append(cname)
+            continue
+
+        choice = on_conflict
+        chosen_source_idx: int | None = None
+        if on_conflict == "ask":
+            if not sys.stdin.isatty():
+                actions_taken["conflicts_skipped"].append(cname)
+                continue
+            print(f"\nConflict for '{cname}' [{kind}]:", file=sys.stderr)
+            if conflict.get("library_path"):
+                print(
+                    f"  library: {conflict['library_path']} (sha256={(conflict.get('library_sha256') or '')[:12]})",
+                    file=sys.stderr,
+                )
+            for idx, src in enumerate(sources, start=1):
+                print(f"  [{idx}] {src['path']} (sha256={src['sha256'][:12]})", file=sys.stderr)
+            if kind == "library_vs_source":
+                prompt = "Choose [s]kip / [k]eep-both (save extra copy) / [r]eplace library copy [s]: "
+            else:
+                prompt = f"Choose [s]kip / [k]eep-both (save extra copies) / [1-{len(sources)}] copy as '{cname}' [s]: "
+            try:
+                ans = input(prompt).strip().lower()
+            except EOFError:
+                ans = "s"
+            if ans in {"k", "keep-both"}:
+                choice = "keep-both"
+            elif ans in {"r", "replace"} and kind == "library_vs_source":
+                choice = "replace"
+            elif ans.isdigit() and kind == "source_vs_source" and 1 <= int(ans) <= len(sources):
+                choice = "pick-one"
+                chosen_source_idx = int(ans) - 1
+            else:
+                actions_taken["conflicts_skipped"].append(cname)
+                continue
+
+        if choice == "keep-both":
+            seen_hashes: set[str] = set()
+            for src in sources:
+                if src["sha256"] in seen_hashes:
+                    continue
+                seen_hashes.add(src["sha256"])
+                src_dir = Path(src["path"])
+                src_root = Path(src["source_root"])
+                variant_name = _allocate_variant_name(
+                    cname, src_root, lib_root, reserved_names, reserved_folders
+                )
+                dest = _install_variant_copy(src_dir, lib_root, variant_name)
+                overrides[variant_name] = {
+                    "source_type": "migrated-conflict-copy",
+                    "source": str(src_dir),
+                    "repo_url": None,
+                    "branch": None,
+                    "subpath": None,
+                    "commit_sha": None,
+                    "updated_at": utc_now_iso(),
+                }
+                actions_taken["conflict_variants_saved"].append(
+                    {
+                        "original_name": cname,
+                        "saved_as": variant_name,
+                        "source_path": str(src_dir),
+                        "target_path": str(dest),
+                    }
+                )
+        elif choice == "replace" and kind == "library_vs_source":
+            src = sources[0]
+            src_dir = Path(src["path"])
+            dest = Path(conflict["library_path"])
+            create_backup_snapshot(lib_root, f"migrate-replace-{cname}", rel_paths=[dest.relative_to(lib_root).as_posix()])
+            stage_and_swap_skill_dir(src_dir, dest)
+            overrides[cname] = {
+                "source_type": "migrated",
+                "source": str(src_dir),
+                "repo_url": None,
+                "branch": None,
+                "subpath": None,
+                "commit_sha": None,
+                "updated_at": utc_now_iso(),
+            }
+            actions_taken["conflicts_replaced"].append(
+                {"name": cname, "source_path": str(src_dir), "target_path": str(dest)}
+            )
+        elif choice == "pick-one" and chosen_source_idx is not None:
+            src = sources[chosen_source_idx]
+            src_dir = Path(src["path"])
+            target_folder = safe_target_name(cname)
+            dest = lib_root / target_folder
+            stage_and_swap_skill_dir(src_dir, dest)
+            reserved_names.add(cname)
+            reserved_folders.add(target_folder)
+            overrides[cname] = {
+                "source_type": "migrated",
+                "source": str(src_dir),
+                "repo_url": None,
+                "branch": None,
+                "subpath": None,
+                "commit_sha": None,
+                "updated_at": utc_now_iso(),
+            }
+            actions_taken["copied"].append(
+                {"name": cname, "source_path": str(src_dir), "target_path": str(dest), "sha256": src["sha256"]}
+            )
+
+    # 3. Verify identical duplicates against library, pack into verified .tar.gz archive, THEN remove legacy copies
+    removals_queue: list[dict[str, Any]] = []
+    for dup in list(plan["identical_duplicates"]) + verified_unique_for_prune:
+        src_path = Path(dup["source_path"])
+        src_root = Path(dup["source_root"])
+        lib_path = Path(dup["library_path"])
+        if not src_path.is_dir() or src_path.is_symlink():
+            continue
+        if _has_system_path_component(src_path):
+            continue
+        if src_path.resolve() == src_root.resolve() or src_path.resolve() == lib_root:
+            continue
+        if src_path.resolve().is_relative_to(lib_root):
+            continue
+        if not lib_path.is_dir():
+            continue
+        if compute_dir_sha256(lib_path) != dup["sha256"]:
+            continue
+        if compute_dir_sha256(src_path) != dup["sha256"]:
+            continue
+        removals_queue.append(dup)
+
+    if removals_queue:
+        archive_dir = state_archive_root(args.archive_dir)
+        archive_path = create_verified_migration_archive(removals_queue, archive_dir, lib_root)
+        actions_taken["archive_path"] = str(archive_path)
+        for entry in removals_queue:
+            src_path = Path(entry["source_path"])
+            shutil.rmtree(src_path)
+            actions_taken["archived_and_removed"].append(
+                {
+                    "name": entry["name"],
+                    "removed_path": str(src_path),
+                    "library_path": entry["library_path"],
+                    "sha256": entry["sha256"],
+                    "reason": entry["reason"],
+                }
+            )
+
+    # 4. Sync lockfile, INVENTORY.md, and ROUTING.md atomically
+    sync_metadata_files(lib_root, overrides=overrides, take_backup=False)
+
+    report = {"mode": "apply", **plan, "actions_taken": actions_taken}
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        _print_migration_report(report, prune_migrated=prune_migrated, on_conflict=on_conflict)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Argument Parser
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    default_root = str(get_default_library_root())
+    parser = argparse.ArgumentParser(
+        prog="skillctl",
+        description="Unified SkillLibrary lifecycle, migration, lockfile, inventory, routing, backup, and health CLI.",
+    )
+    parser.add_argument(
+        "--root",
+        default=default_root,
+        help="SkillLibrary root path (default: $SKILL_LIBRARY_ROOT or ~/SkillLibrary)",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="Initialize a clean SkillLibrary structure (INVENTORY.md, ROUTING.md, skills.lock.json, .gitignore)")
+    p_init.add_argument("--library", help="Target SkillLibrary directory path (overrides --root)")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing .gitignore with default template")
+    p_init.add_argument("--json", action="store_true", help="Output JSON summary")
+    p_init.set_defaults(func=cmd_init)
+
+    # migrate
+    p_mig = sub.add_parser(
+        "migrate",
+        help="Safely migrate skills from native harness directories into SkillLibrary (always skips .system)",
+    )
+    p_mig.add_argument("--library", help="Target SkillLibrary directory path (overrides --root)")
+    mig_mode = p_mig.add_mutually_exclusive_group()
+    mig_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview migration plan without modifying any files (default when neither flag is passed)",
+    )
+    mig_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute migration: copy unique skills, archive & remove identical duplicates, protect conflicts",
+    )
+    p_mig.add_argument(
+        "--source",
+        action="append",
+        default=[],
+        help="Custom legacy skills directory to scan (repeatable; defaults to common native harness dirs)",
+    )
+    p_mig.add_argument(
+        "--on-conflict",
+        choices=["skip", "keep-both", "ask"],
+        default="skip",
+        help="How to handle same-name skills with different content (default: skip; never auto-deletes)",
+    )
+    p_mig.add_argument(
+        "--prune-migrated",
+        action="store_true",
+        help="Also archive (.tar.gz) and remove legacy source copies of newly migrated unique skills after SHA-256 verification",
+    )
+    p_mig.add_argument(
+        "--archive-dir",
+        help="Directory for compressed .tar.gz safety archives (default: $SKILLCTL_STATE_DIR/archives)",
+    )
+    p_mig.add_argument(
+        "--include-bootstrap",
+        action="store_true",
+        help="Include 'find-skills' bootstrap skill in migration scan",
+    )
+    p_mig.add_argument(
+        "--allow-large-files",
+        action="store_true",
+        help="Allow migrating skills containing files larger than 25 MB",
+    )
+    p_mig.add_argument("--json", action="store_true", help="Output JSON report")
+    p_mig.set_defaults(func=cmd_migrate)
+
+    # backup-config
+    p_bcfg = sub.add_parser("backup-config", help="Save a timestamped backup of an agent MCP configuration file")
+    p_bcfg.add_argument("config_path", help="Path to the external agent MCP configuration file")
+    p_bcfg.add_argument("--json", action="store_true", help="Output JSON")
+    p_bcfg.set_defaults(func=cmd_backup_config)
+
+    # add
+    p_add = sub.add_parser("add", help="Install skills from GitHub or local folders into SkillLibrary")
+    p_add.add_argument("source", help="Local directory path or GitHub repo (owner/repo, owner/repo@skill, or URL)")
+    p_add.add_argument("--skill", action="append", default=[], help="Specific skill name(s) to install")
+    p_add.add_argument("--all", action="store_true", help="Install all skills found in a multi-skill source")
+    p_add.add_argument("--name", help="Override destination folder name (single skill only)")
+    p_add.add_argument("--force", action="store_true", help="Overwrite if destination folder already exists")
+    p_add.add_argument("--allow-collision", action="store_true", help="Allow duplicate frontmatter name")
+    p_add.add_argument("--allow-large-files", action="store_true", help="Allow installing files larger than 25 MB")
+    p_add.add_argument("--list", action="store_true", help="List available skills in source without installing")
+    p_add.add_argument("--dry-run", action="store_true", help="Validate without writing files")
+    p_add.set_defaults(func=cmd_add)
+
+    # update
+    p_upd = sub.add_parser("update", help="Update GitHub-installed skills recorded in skills.lock.json")
+    p_upd.add_argument("names", nargs="*", help="Skill name(s) to update")
+    p_upd.add_argument("--all", action="store_true", help="Update all GitHub-tracked skills")
+    p_upd.add_argument("--force", action="store_true", help="Reinstall even if commit SHA matches")
+    p_upd.add_argument("--allow-large-files", action="store_true", help="Allow upstream files larger than 25 MB")
+    p_upd.add_argument("--dry-run", action="store_true", help="Check for updates without modifying files")
+    p_upd.set_defaults(func=cmd_update)
+
+    # remove
+    p_rm = sub.add_parser("remove", help="Remove an installed skill and sync metadata")
+    p_rm.add_argument("name", help="Skill name or folder path")
+    p_rm.add_argument("--allow-plugin", action="store_true", help="Allow removing a skill under _plugins/")
+    p_rm.add_argument("--dry-run", action="store_true", help="Preview removal without deleting files")
+    p_rm.set_defaults(func=cmd_remove)
+
+    # list
+    p_ls = sub.add_parser("list", help="List indexed skills in SkillLibrary")
+    p_ls.add_argument("--scope", choices=["all", "personal", "plugin"], default="all")
+    p_ls.add_argument("--json", action="store_true", help="Output JSON")
+    p_ls.set_defaults(func=cmd_list)
+
+    # clean
+    p_cln = sub.add_parser("clean", help="Remove __pycache__, *.pyc, and .DS_Store clutter")
+    p_cln.add_argument("--dry-run", action="store_true", help="Preview files/dirs to clean")
+    p_cln.set_defaults(func=cmd_clean)
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Audit frontmatter, collisions, links, clutter, and metadata sync")
+    p_doc.add_argument("--strict", action="store_true", help="Fail on clutter, unapproved >25MB files, or metadata drift")
+    p_doc.add_argument("--json", action="store_true", help="Output JSON report")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    # sync-lock
+    p_lock = sub.add_parser("sync-lock", help="Synchronize skills.lock.json with disk state")
+    p_lock.add_argument("--check", action="store_true", help="Exit 1 if skills.lock.json is out of sync")
+    p_lock.set_defaults(func=cmd_sync_lock)
+
+    # sync-inventory
+    p_inv = sub.add_parser("sync-inventory", help="Regenerate INVENTORY.md from disk state")
+    p_inv.add_argument("--check", action="store_true", help="Exit 1 if INVENTORY.md is out of sync")
+    p_inv.set_defaults(func=cmd_sync_inventory)
+
+    # sync-routing
+    p_rout = sub.add_parser("sync-routing", help="Sync auto-indexed block in ROUTING.md while preserving curated tables")
+    p_rout.add_argument("--check", action="store_true", help="Exit 1 if ROUTING.md is out of sync")
+    p_rout.set_defaults(func=cmd_sync_routing)
+
+    # sync-all
+    p_all = sub.add_parser("sync-all", help="Synchronize skills.lock.json, INVENTORY.md, and ROUTING.md atomically")
+    p_all.add_argument("--check", action="store_true", help="Exit 1 if any metadata file is out of sync")
+    p_all.set_defaults(func=cmd_sync_all)
+
+    # approve-file
+    p_app = sub.add_parser("approve-file", help="Pin an approved >25MB file by size and SHA-256 in skills.lock.json")
+    p_app.add_argument("rel_path", help="Relative path inside SkillLibrary")
+    p_app.add_argument("--reason", default="User-approved baseline asset", help="Approval reason")
+    p_app.set_defaults(func=cmd_approve_file)
+
+    # backups
+    p_bak = sub.add_parser("backups", help="List or restore automatic pre-mutation backup snapshots")
+    bsub = p_bak.add_subparsers(dest="backups_action", required=True)
+    bsub.add_parser("list", help="List recent snapshots")
+    p_res = bsub.add_parser("restore", help="Restore a snapshot (default: latest)")
+    p_res.add_argument("snapshot", nargs="?", default="latest", help="Snapshot ID or 'latest'")
+    p_bak.set_defaults(func=cmd_backups)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

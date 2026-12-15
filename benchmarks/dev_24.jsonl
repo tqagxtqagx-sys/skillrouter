@@ -1,0 +1,24 @@
+{"id":"dev-01","category":"ar","query":"أريد تصميم واجهة برمجية لمتجر إلكتروني مع ترقيم صفحات ومعالجة الأخطاء","expected_top1":["api-design"]}
+{"id":"dev-02","category":"ar","query":"ساعدني في إعداد ملف تسليم للجلسة القادمة ليكمل وكيل آخر المهمة","expected_top1":["handoff"]}
+{"id":"dev-03","category":"ar","query":"كيف أحذف الصمت وأضبط الصوت في فيديو محلياً","expected_top1":["ffmpeg-skill"]}
+{"id":"dev-04","category":"ar","query":"إصلاح تجمد شاشة تطبيق أندرويد وبطء الخيط الرئيسي","expected_top1":["anr-audit-and-fix"]}
+{"id":"dev-05","category":"ar","query":"مراجعة أمان الكود وفحص الثغرات البرمجية في المستودع","expected_top1":["security-review","find-security-vulnerabilities-in-code"]}
+{"id":"dev-06","category":"ar","query":"تحليل تسرب الذاكرة في المتصفح وتطبيق نود","expected_top1":["memory-leak-debugging"]}
+{"id":"dev-07","category":"en","query":"Design HTTP REST endpoints with cursor pagination and idempotency keys","expected_top1":["api-design"]}
+{"id":"dev-08","category":"en","query":"Write Firestore security rules preventing privilege escalation and update bypasses","expected_top1":["firestore-rules-creation"]}
+{"id":"dev-09","category":"en","query":"Set up a Three.js scene with perspective camera, renderer, and animation loop","expected_top1":["threejs-fundamentals"]}
+{"id":"dev-10","category":"en","query":"Configure Blender lighting rigs and shadows for a 3D scene","expected_top1":["blender-lighting"]}
+{"id":"dev-11","category":"mixed","query":"إنشاء قواعد أمان Firestore لحماية بيانات المستخدمين","expected_top1":["firestore-rules-creation"]}
+{"id":"dev-12","category":"mixed","query":"تحسين أداء Jetpack Compose وتقليل recompositions","expected_top1":["jetpack-compose-performance"]}
+{"id":"dev-13","category":"mixed","query":"استعلام قواعد بيانات PubMed عن أبحاث وتجارب سريرية","expected_top1":["pubmed-database-literature","pubmed-database-chemistry"]}
+{"id":"dev-14","category":"mixed","query":"توليد ترجمة SRT وحرقها على الفيديو محلياً","expected_top1":["subtitle-skill"]}
+{"id":"dev-15","category":"multi","query":"Probe media streams and loudness with ffprobe, then verify delivery QC pass or fail","expected_all":["media-analysis","qc-skill"]}
+{"id":"dev-16","category":"multi","query":"Design REST API endpoints and test them for API security vulnerabilities","expected_all":["api-design","api-security-testing"]}
+{"id":"dev-17","category":"multi","query":"Write custom GLSL shaders and add bloom post-processing in Three.js","expected_all":["threejs-shaders","threejs-postprocessing"]}
+{"id":"dev-18","category":"multi","query":"Inspect authentication cookies and optimize Largest Contentful Paint in Chrome DevTools","expected_all":["cookie-debugging","debug-optimize-lcp"]}
+{"id":"dev-19","category":"no_skill","query":"What is the tallest mountain in Africa?","expect_empty":true}
+{"id":"dev-20","category":"no_skill","query":"ما هي ألوان علم البرازيل؟","expect_empty":true}
+{"id":"dev-21","category":"no_skill","query":"Explain how photosynthesis converts sunlight into glucose in plants.","expect_empty":true}
+{"id":"dev-22","category":"ambiguous","query":"Make it cleaner.","expect_empty":true}
+{"id":"dev-23","category":"ambiguous","query":"حسّنه شوي.","expect_empty":true}
+{"id":"dev-24","category":"ambiguous","query":"Handle this for me.","expect_empty":true}

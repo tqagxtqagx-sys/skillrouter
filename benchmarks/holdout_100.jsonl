@@ -1,0 +1,100 @@
+{"id":"ar-01","category":"ar","query":"صمّم نقاط نهاية لتطبيق طلبات مع ترقيم الصفحات بالمؤشر ومنع التكرار عند إعادة المحاولة","expected_top1":["api-design"]}
+{"id":"ar-02","category":"ar","query":"جهّز ملف تسليم مختصر للجلسة الحالية يشمل الهدف والقرارات والعوائق والخطوات التالية لوكيل آخر يكمل العمل","expected_top1":["handoff"]}
+{"id":"ar-03","category":"ar","query":"أريد قص مقطع فيديو وضغطه وتغيير مقاسه إلى 720p مع إزالة الصمت وتعديل مستوى الصوت محلياً","expected_top1":["ffmpeg-skill","ffmpeg"]}
+{"id":"ar-04","category":"ar","query":"اضبط معادل الصوت والضغط ومستوى الجهارة لإخراج مزج وماسترينغ لحوار بودكاست وفيلم قصير","expected_top1":["audio-mixing-mastering"]}
+{"id":"ar-05","category":"ar","query":"افحص ملف صوتي أو فيديو لاستخراج بيانات الترميز ومعدل العينات وعدد القنوات ومواضع قص المشاهد دون قرار قبول أو رفض","expected_top1":["media-analysis"]}
+{"id":"ar-06","category":"ar","query":"تحقق من مطابقة ملف الفيديو والصوت النهائي لمواصفات التسليم وأصدر حكم نجاح أو فشل","expected_top1":["qc-skill"]}
+{"id":"ar-07","category":"ar","query":"تفريغ الكلام من ملف صوتي أو فيديو محلياً إلى نص مقسّم بتوقيتات زمنية دقيقة بدون سحابة","expected_top1":["transcription-skill"]}
+{"id":"ar-08","category":"ar","query":"إنشاء ملفات ترجمة نصية والتحقق من صحتها وترجمتها وحرقها على الفيديو","expected_top1":["subtitle-skill"]}
+{"id":"ar-09","category":"ar","query":"توليد مؤثرات صوتية وخلفية موسيقية بملفات صوتية محلية مع توثيق المصدر لفيديو","expected_top1":["sound-design-skill"]}
+{"id":"ar-10","category":"ar","query":"توجيه تصحيح الألوان والتدرج اللوني السينمائي للفيديو واللقطات","expected_top1":["color-grading"]}
+{"id":"ar-11","category":"ar","query":"توجيه تحرير الحوار والدبلجة التكميلية ومزامنة الشفاه للفيلم والإعلان","expected_top1":["dialogue-editing-adr"]}
+{"id":"ar-12","category":"ar","query":"توجيه المونتاج وإيقاع القطع وتسلسل اللقطات لفيديو إعلاني وتشويقي","expected_top1":["editing-montage"]}
+{"id":"ar-13","category":"ar","query":"تصميم بنية نظيفة متعددة الوحدات لتطبيق أندرويد تفصل طبقة النطاق والبيانات والعرض مع واجهات المستودع","expected_top1":["android-clean-architecture"]}
+{"id":"ar-14","category":"ar","query":"تشخيص وإصلاح تجمد واجهة تطبيق أندرويد وعدم استجابة التطبيق على الخيط الرئيسي","expected_top1":["anr-audit-and-fix"]}
+{"id":"ar-15","category":"ar","query":"تدقيق أمان أذونات تطبيق أندرويد ومنع التسريب عبر الصلاحيات الخطرة","expected_top1":["android-permissions-security"]}
+{"id":"ar-16","category":"ar","query":"فحص أمان الروابط العميقة والنوايا والمكونات المكشوفة في تطبيق أندرويد","expected_top1":["android-intent-security"]}
+{"id":"ar-17","category":"ar","query":"تقييم أمان واجهات البرمجة ضد الثغرات واختبار التفويض وحقن الاستعلامات","expected_top1":["api-security-testing"]}
+{"id":"ar-18","category":"ar","query":"إجراء مراجعة أمنية شاملة للكود لاكتشاف ثغرات المصادقة والتحكم بالوصول والتشفير","expected_top1":["security-review","find-security-vulnerabilities-in-code"]}
+{"id":"ar-19","category":"ar","query":"كتابة اختبارات شاملة من البداية للنهاية لمحاكاة رحلة المستخدم في المتصفح","expected_top1":["e2e-testing"]}
+{"id":"ar-20","category":"ar","query":"اتباع منهجية التطوير الموجه بالاختبارات بكتابة الاختبار الفاشل أولاً ثم الكود ثم التحسين","expected_top1":["tdd-workflow"]}
+{"id":"ar-21","category":"ar","query":"إعادة هيكلة كود قديم بأمان مع الحفاظ على السلوك دون كسر التوافق","expected_top1":["safe-refactor"]}
+{"id":"ar-22","category":"ar","query":"تحليل أثر التغيير قبل تعديل ملفات ومكونات مرتبطة في المشروع","expected_top1":["change-impact"]}
+{"id":"ar-23","category":"ar","query":"تحويل النص المكتوب إلى تعليق صوتي بشري باستخدام الذكاء الاصطناعي الصوتي","expected_top1":["text-to-speech"]}
+{"id":"ar-24","category":"ar","query":"إزالة الضوضاء الخلفية وعزل الصوت البشري من تسجيل صوتي","expected_top1":["voice-isolator"]}
+{"id":"ar-25","category":"ar","query":"تصحيح أخطاء تسرب الذاكرة وارتفاع استهلاك الذاكرة في تطبيق ويب جافاسكربت","expected_top1":["memory-leak-debugging"]}
+{"id":"ar-26","category":"ar","query":"تحليل وتحسين سرعة ظهور أكبر عنصر مرئي في صفحة الويب وتسريع التحميل","expected_top1":["debug-optimize-lcp"]}
+{"id":"ar-27","category":"ar","query":"تدقيق إمكانية الوصول وتباين الألوان والتنقل بلوحة المفاتيح في صفحة ويب","expected_top1":["a11y-debugging"]}
+{"id":"ar-28","category":"ar","query":"كتابة وتحصين قواعد أمان قاعدة بيانات فايرستور لمنع تصعيد الصلاحيات","expected_top1":["firestore-rules-creation"]}
+{"id":"ar-29","category":"ar","query":"البحث في التجارب السريرية المسجلة حسب المرض والدواء والمرحلة ومعايير الأهلية","expected_top1":["clinical-trials-database"]}
+{"id":"ar-30","category":"ar","query":"فحص وتصوير الإضاءة والظلال ومصادر الضوء في مشهد ثلاثي الأبعاد داخل بلندر","expected_top1":["blender-lighting"]}
+{"id":"en-01","category":"en","query":"Write Firestore security rules with strict schema validation, RBAC claims, and no update bypasses","expected_top1":["firestore-rules-creation"]}
+{"id":"en-02","category":"en","query":"Audit existing Firebase security rules for privilege escalation and resource exhaustion vulnerabilities","expected_top1":["firebase-security-rules-auditor"]}
+{"id":"en-03","category":"en","query":"Optimize Jetpack Compose recompositions, stability annotations, and lazy list scrolling jank","expected_top1":["jetpack-compose-performance"]}
+{"id":"en-04","category":"en","query":"Analyze R8 shrinker keep rules, obfuscation mapping, and DEX size bloat in Android release builds","expected_top1":["r8-analyzer"]}
+{"id":"en-05","category":"en","query":"Design Kotlin coroutines structured concurrency, StateFlow, SharedFlow, and cancellation safety","expected_top1":["kotlin-coroutines-flows"]}
+{"id":"en-06","category":"en","query":"Configure Android edge-to-edge window insets, transparent system bars, and IME padding","expected_top1":["edge-to-edge"]}
+{"id":"en-07","category":"en","query":"Inspect cookies, SameSite attributes, 401 session expiration, and Set-Cookie headers in Chrome DevTools","expected_top1":["cookie-debugging"]}
+{"id":"en-08","category":"en","query":"Optimize glTF 3D models with gltf-transform, Draco geometry compression, and KTX2 textures for the browser","expected_top1":["threejs-asset-pipeline"]}
+{"id":"en-09","category":"en","query":"Write custom GLSL vertex and fragment shaders with uniforms and varyings for WebGL","expected_top1":["threejs-shaders"]}
+{"id":"en-10","category":"en","query":"Set up PBR materials, roughness maps, metallic surfaces, and toon shading in Three.js","expected_top1":["threejs-materials"]}
+{"id":"en-11","category":"en","query":"Configure Blender Cycles/Eevee render engines, sampling denoiser, and output passes","expected_top1":["blender-rendering"]}
+{"id":"en-12","category":"en","query":"Unwrap UVs, pack texture islands, and fix UV stretching on 3D meshes in Blender","expected_top1":["blender-uv-texturing"]}
+{"id":"en-13","category":"en","query":"Export FBX and glTF meshes from Blender with collision cages and game-engine scale settings","expected_top1":["blender-export"]}
+{"id":"en-14","category":"en","query":"Test web applications systematically against OWASP Top 10 injection, broken access control, and SSRF","expected_top1":["owasp-top-10-testing"]}
+{"id":"en-15","category":"en","query":"Query protein sequences, functional annotations, GO terms, and UniParc accessions programmatically","expected_top1":["uniprot-database"]}
+{"id":"en-16","category":"en","query":"Retrieve AlphaFold predicted 3D protein structure confidence scores pLDDT and domain boundaries by UniProt ID","expected_top1":["alphafold-database-fetch-and-analyze"]}
+{"id":"en-17","category":"en","query":"Look up clinical pathogenicity classifications and review status for human genetic variants in ClinVar","expected_top1":["clinvar-database"]}
+{"id":"en-18","category":"en","query":"Check population allele frequencies and gene loss-of-function constraint metrics pLI and LOEUF in gnomAD","expected_top1":["gnomad-database"]}
+{"id":"en-19","category":"en","query":"Query bioactive compounds, IC50 Ki bioactivity measurements, and approved drug targets in ChEMBL","expected_top1":["chembl-database"]}
+{"id":"en-20","category":"en","query":"Build an Apache Airflow DAG for Cloud Composer with task dependencies and retries","expected_top1":["gcp-managed-airflow-dag-authoring"]}
+{"id":"mix-01","category":"mixed","query":"صمّم REST API لنظام حجز تذاكر مع cursor pagination و idempotency key","expected_top1":["api-design"]}
+{"id":"mix-02","category":"mixed","query":"اكتب قواعد أمان Firestore Security Rules مع التحقق من الصلاحيات و custom claims","expected_top1":["firestore-rules-creation"]}
+{"id":"mix-03","category":"mixed","query":"فحص أمان تطبيق Android ضد ثغرات JNI و native memory corruption في C++","expected_top1":["android-jni-security"]}
+{"id":"mix-04","category":"mixed","query":"حسّن أداء Jetpack Compose وقلل recomposition في قوائم LazyColumn","expected_top1":["jetpack-compose-performance"]}
+{"id":"mix-05","category":"mixed","query":"اكتب اختبارات Jetpack Compose UI tests للتحقق من semantics و focus وحالة النقر","expected_top1":["compose-ui-testing-patterns"]}
+{"id":"mix-06","category":"mixed","query":"اضبط إضاءة وظلال ومصادر HDR environment lighting داخل مشهد Three.js","expected_top1":["threejs-lighting"]}
+{"id":"mix-07","category":"mixed","query":"بناء مشهد 3D تفاعلي داخل React باستخدام React Three Fiber و drei","expected_top1":["threejs-react-three-fiber"]}
+{"id":"mix-08","category":"mixed","query":"توليد فيديو تعريفي سينمائي لمنتج ويب من لقطات حقيقية للمتصفح باستخدام Remotion shot cards","expected_top1":["video-shotcraft"]}
+{"id":"mix-09","category":"mixed","query":"إضافة رسوم متحركة وترجمات متزامنة مع الصوت فوق فيديو حقيقي بـ Remotion و FFmpeg","expected_top1":["remotion-ffmpeg-skill"]}
+{"id":"mix-10","category":"mixed","query":"تصدير خط زمني لمشروع مونتاج إلى Premiere Pro أو DaVinci Resolve وقراءة التعديلات","expected_top1":["nle-bridge-skill"]}
+{"id":"mix-11","category":"mixed","query":"تحليل ملف صوتي وقياس LUFS و ffprobe streams وتقطيع المشاهد بدون حكم QC","expected_top1":["media-analysis"]}
+{"id":"mix-12","category":"mixed","query":"فحص ملفات أبحاث طبية في PubMed للبحث عن clinical trials والملخصات","expected_top1":["pubmed-database-literature","pubmed-database-chemistry"]}
+{"id":"mix-13","category":"mixed","query":"إنشاء نماذج SQLX وتحويلات Dataform داخل BigQuery pipeline","expected_top1":["dataform-bigquery"]}
+{"id":"mix-14","category":"mixed","query":"تطوير نماذج dbt لـ BigQuery وتحسين استعلامات SQL في المشروع","expected_top1":["dbt-bigquery"]}
+{"id":"mix-15","category":"mixed","query":"نشر موقع ويب ثابت SPA على Firebase Hosting وضبط redirects و preview channels","expected_top1":["firebase-hosting-basics"]}
+{"id":"multi-01","category":"multi","query":"Inspect a WAV audio file for codec, sample rate, and loudness, then run delivery quality control to pass or fail against a 48 kHz spec","expected_all":["media-analysis","qc-skill"]}
+{"id":"multi-02","category":"multi","query":"Transcribe speech from an MP4 interview locally into timestamped text, then generate validated SRT subtitles and burn captions into the video","expected_all":["transcription-skill","subtitle-skill"]}
+{"id":"multi-03","category":"multi","query":"Design a Clean Architecture multi-module Android app with domain and data layers, and configure structured Kotlin Coroutines and StateFlow","expected_all":["android-clean-architecture","kotlin-coroutines-flows"]}
+{"id":"multi-04","category":"multi","query":"Write Firestore security rules for a multi-tenant app, then audit the Firebase security rules for privilege escalation loopholes","expected_all":["firestore-rules-creation","firebase-security-rules-auditor"]}
+{"id":"multi-05","category":"multi","query":"Design REST API endpoints with pagination and idempotency, then perform API security testing for BOLA and broken authentication","expected_all":["api-design","api-security-testing"]}
+{"id":"multi-06","category":"multi","query":"Analyze codebase change impact before modifying core modules, then perform a safe refactor preserving external behavior","expected_all":["change-impact","safe-refactor"]}
+{"id":"multi-07","category":"multi","query":"Debug Largest Contentful Paint slow hero image load and inspect authentication 401 cookies in Chrome DevTools","expected_all":["debug-optimize-lcp","cookie-debugging"]}
+{"id":"multi-08","category":"multi","query":"Create custom GLSL shaders and configure bloom post-processing composer passes in a Three.js scene","expected_all":["threejs-shaders","threejs-postprocessing"]}
+{"id":"multi-09","category":"multi","query":"Set up Blender three-point lighting and configure camera focal length and depth of field framing","expected_all":["blender-lighting","blender-cameras"]}
+{"id":"multi-10","category":"multi","query":"Plan sound design Foley effects and advise on EQ, compression, and LUFS loudness mastering for a trailer","expected_all":["sound-design-foley","audio-mixing-mastering"]}
+{"id":"multi-11","category":"multi","query":"Isolate clean speech vocals by removing background noise, then dub the audio into Spanish using ElevenLabs","expected_all":["voice-isolator","dubbing"]}
+{"id":"multi-12","category":"multi","query":"Look up human variant pathogenicity in ClinVar and check population allele frequencies and LOEUF constraint in gnomAD","expected_all":["clinvar-database","gnomad-database"]}
+{"id":"multi-13","category":"multi","query":"Fetch an AlphaFold predicted protein structure by UniProt ID and render residue highlights in PyMOL","expected_all":["alphafold-database-fetch-and-analyze","pymol"]}
+{"id":"multi-14","category":"multi","query":"فحص أمان أذونات أندرويد وفحص أمان الروابط العميقة والنوايا المكشوفة في التطبيق","expected_all":["android-permissions-security","android-intent-security"]}
+{"id":"multi-15","category":"multi","query":"تفريغ الكلام من فيديو محلياً إلى نص بتوقيتات زمنية ثم إنشاء ملفات ترجمة SRT وحرقها على الفيديو","expected_all":["transcription-skill","subtitle-skill"]}
+{"id":"none-01","category":"no_skill","query":"What is the capital city of France and what river flows through it?","expect_empty":true}
+{"id":"none-02","category":"no_skill","query":"Give me a traditional recipe for baking homemade sourdough bread with rosemary and olive oil.","expect_empty":true}
+{"id":"none-03","category":"no_skill","query":"Write a short motivational bedtime fable about a curious desert fox counting stars.","expect_empty":true}
+{"id":"none-04","category":"no_skill","query":"Calculate 148 multiplied by 27 and explain the long multiplication steps.","expect_empty":true}
+{"id":"none-05","category":"no_skill","query":"Translate the proverb 'actions speak louder than words' into Spanish and French.","expect_empty":true}
+{"id":"none-06","category":"no_skill","query":"ما هي عاصمة المملكة العربية السعودية وأكبر مدنها من حيث عدد السكان؟","expect_empty":true}
+{"id":"none-07","category":"no_skill","query":"أعطني وصفة سريعة لتحضير قهوة عربية بالهيل والزعفران في المنزل","expect_empty":true}
+{"id":"none-08","category":"no_skill","query":"كم عدد أيام السنة الكبيسة ولماذا نضيف يوماً في شهر فبراير؟","expect_empty":true}
+{"id":"none-09","category":"no_skill","query":"اقترح عليّ خطة سياحية لمدة ثلاثة أيام لزيارة مدن جبلية باردة في الصيف","expect_empty":true}
+{"id":"none-10","category":"no_skill","query":"Decode the invisible rainbow aura of an imaginary crystal unicorn sleeping on the moon.","expect_empty":true}
+{"id":"amb-01","category":"ambiguous","query":"Make it better.","expect_empty":true}
+{"id":"amb-02","category":"ambiguous","query":"Fix this thing please.","expect_empty":true}
+{"id":"amb-03","category":"ambiguous","query":"Do the usual stuff quickly.","expect_empty":true}
+{"id":"amb-04","category":"ambiguous","query":"Can you help me with that?","expect_empty":true}
+{"id":"amb-05","category":"ambiguous","query":"Improve it a bit more.","expect_empty":true}
+{"id":"amb-06","category":"ambiguous","query":"حسّن هذا الشيء لو سمحت.","expect_empty":true}
+{"id":"amb-07","category":"ambiguous","query":"ضبّطه لي بشكل أفضل.","expect_empty":true}
+{"id":"amb-08","category":"ambiguous","query":"سوي اللي تشوفه مناسب.","expect_empty":true}
+{"id":"amb-09","category":"ambiguous","query":"ممكن مساعدة بسيطة؟","expect_empty":true}
+{"id":"amb-10","category":"ambiguous","query":"Just check everything and make it nice.","expect_empty":true}

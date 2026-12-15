@@ -1,0 +1,27 @@
+# Compiled binaries & Go build artifacts
+/skillrouter
+/skillrouter-eval
+*.exe
+*.out
+*.test
+
+# Evaluation outputs
+eval-results.json
+holdout-results.json
+
+# Python clutter
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak

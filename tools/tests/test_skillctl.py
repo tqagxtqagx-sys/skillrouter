@@ -702,7 +702,7 @@ class SkillCtlUnitTests(unittest.TestCase):
             stage = base / "stage"
             stage.mkdir()
             fake_bin = stage / "skillrouter"
-            fake_bin.write_text("#!/usr/bin/env sh\necho 0.4.0\n", encoding="utf-8")
+            fake_bin.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
 
             asset_name = "skillrouter_linux_amd64.tar.gz"
@@ -733,7 +733,7 @@ class SkillCtlUnitTests(unittest.TestCase):
             self.assertTrue(os.access(bin_out / "skillctl", os.X_OK))
             self.assertIn("Installed prebuilt SkillRouter", res_ok.stdout)
             self.assertIn("Installed skillctl CLI", res_ok.stdout)
-            self.assertIn("version 0.4.0", res_ok.stdout)
+            self.assertIn("version 0.5.0", res_ok.stdout)
             self.assertIn("skillctl connect --client auto --dry-run", res_ok.stdout)
 
             # Tamper with checksums.txt -> installer MUST abort and NOT install binary or skillctl
@@ -762,7 +762,7 @@ class SkillCtlUnitTests(unittest.TestCase):
             lib.mkdir()
             fake_bin = fake_home / ".local" / "bin" / "skillrouter"
             fake_bin.parent.mkdir(parents=True)
-            fake_bin.write_text("#!/usr/bin/env sh\necho 0.4.0\n", encoding="utf-8")
+            fake_bin.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
 
             # Populate ONLY Claude Code, Codex, and Antigravity (intentionally NO Cursor and NO Gemini CLI settings.json)
@@ -917,8 +917,8 @@ class SkillCtlUnitTests(unittest.TestCase):
             bin1 = base / "bin" / "skillrouter-v1"
             bin2 = base / "bin" / "skillrouter-v2"
             bin1.parent.mkdir(parents=True)
-            bin1.write_text("#!/usr/bin/env sh\necho 0.4.0\n", encoding="utf-8")
-            bin2.write_text("#!/usr/bin/env sh\necho 0.4.0\n", encoding="utf-8")
+            bin1.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
+            bin2.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
 
             old_home = os.environ.get("HOME")
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
@@ -1219,6 +1219,173 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ.pop("HOME", None)
                 else:
                     os.environ["HOME"] = old_home
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
+    def test_connect_auto_ingest_toggle_across_all_five_clients(self) -> None:
+        import tomllib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            state_dir = base / "state"
+            lib = base / "CentralLib"
+            lib.mkdir()
+            fake_bin = fake_home / ".local" / "bin" / "skillrouter"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+            # Seed all 5 clients so --client auto detects every single one
+            (fake_home / ".claude.json").write_text('{"numStartups": 1}\n', encoding="utf-8")
+            (fake_home / ".codex").mkdir(parents=True)
+            (fake_home / ".codex" / "config.toml").write_text('model = "gpt-5"\n', encoding="utf-8")
+            (fake_home / ".cursor").mkdir(parents=True)
+            (fake_home / ".cursor" / "mcp.json").write_text('{"mcpServers": {}}\n', encoding="utf-8")
+            (fake_home / ".gemini").mkdir(parents=True)
+            (fake_home / ".gemini" / "settings.json").write_text('{"theme": "Default"}\n', encoding="utf-8")
+            (fake_home / ".gemini" / "antigravity").mkdir(parents=True)
+            (fake_home / ".gemini" / "antigravity" / "mcp_config.json").write_text(
+                '{"mcpServers": {}}\n', encoding="utf-8"
+            )
+
+            old_home = os.environ.get("HOME")
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["HOME"] = str(fake_home)
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                # 1. Dry-run clearly displays auto_ingest status (disabled vs enabled)
+                dry_off = io.StringIO()
+                with redirect_stdout(dry_off):
+                    rc = skillctl.main(["connect", "--client", "auto", "--dry-run", "--root", str(lib)])
+                self.assertEqual(rc, 0)
+                self.assertIn("Auto-ingest:       disabled (default)", dry_off.getvalue())
+
+                dry_on = io.StringIO()
+                with redirect_stdout(dry_on):
+                    rc = skillctl.main(
+                        ["connect", "--client", "auto", "--dry-run", "--auto-ingest", "--root", str(lib)]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertIn("Auto-ingest:       enabled (--auto-ingest)", dry_on.getvalue())
+
+                # 2. Apply WITH --auto-ingest writes --auto-ingest to all 5 clients
+                app_on = io.StringIO()
+                with redirect_stdout(app_on):
+                    rc = skillctl.main(
+                        ["connect", "--client", "auto", "--apply", "--auto-ingest", "--root", str(lib), "--json"]
+                    )
+                self.assertEqual(rc, 0)
+                rep_on = json.loads(app_on.getvalue())
+                self.assertTrue(rep_on["auto_ingest"])
+                self.assertEqual(
+                    [t["client"] for t in rep_on["targets"]],
+                    ["claude", "codex", "cursor", "gemini", "antigravity"],
+                )
+
+                expected_on_args = ["--skills-dir", str(lib.resolve()), "--auto-ingest"]
+                json_clients = [
+                    fake_home / ".claude.json",
+                    fake_home / ".cursor" / "mcp.json",
+                    fake_home / ".gemini" / "settings.json",
+                    fake_home / ".gemini" / "antigravity" / "mcp_config.json",
+                ]
+                for cfg_path in json_clients:
+                    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self.assertEqual(data["mcpServers"]["skillrouter"]["args"], expected_on_args, msg=str(cfg_path))
+                codex_on = tomllib.loads((fake_home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+                self.assertEqual(codex_on["mcp_servers"]["skillrouter"]["args"], expected_on_args)
+
+                # 3. Re-running WITH --auto-ingest is idempotent
+                idem = io.StringIO()
+                with redirect_stdout(idem):
+                    rc = skillctl.main(
+                        ["connect", "--client", "auto", "--apply", "--auto-ingest", "--root", str(lib), "--json"]
+                    )
+                self.assertEqual(rc, 0)
+                for t in json.loads(idem.getvalue())["targets"]:
+                    self.assertEqual(t["action"], "unchanged")
+
+                # 4. Re-running WITHOUT --auto-ingest cleanly removes --auto-ingest (with backups) across all 5 clients
+                app_off = io.StringIO()
+                with redirect_stdout(app_off):
+                    rc = skillctl.main(
+                        ["connect", "--client", "auto", "--apply", "--root", str(lib), "--json"]
+                    )
+                self.assertEqual(rc, 0)
+                rep_off = json.loads(app_off.getvalue())
+                self.assertFalse(rep_off["auto_ingest"])
+                for t in rep_off["targets"]:
+                    self.assertEqual(t["action"], "update")
+                    self.assertTrue(Path(t["backup_path"]).is_file())
+
+                expected_off_args = ["--skills-dir", str(lib.resolve())]
+                for cfg_path in json_clients:
+                    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    self.assertEqual(data["mcpServers"]["skillrouter"]["args"], expected_off_args, msg=str(cfg_path))
+                codex_off = tomllib.loads((fake_home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+                self.assertEqual(codex_off["mcp_servers"]["skillrouter"]["args"], expected_off_args)
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
+    def test_add_on_conflict_skip_rename_and_json_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "Lib"
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                self.assertEqual(skillctl.main(["init", "--library", str(lib)]), 0)
+                s1 = base / "s1" / "alpha"
+                s2 = base / "s2" / "alpha"
+                write_skill(s1, "alpha", "Alpha v1", "# V1\n")
+                write_skill(s2, "alpha", "Alpha v2", "# V2\n")
+
+                # First install with --json
+                b1 = io.StringIO()
+                with redirect_stdout(b1):
+                    self.assertEqual(skillctl.main(["--root", str(lib), "add", str(s1), "--json"]), 0)
+                r1 = json.loads(b1.getvalue())
+                self.assertEqual(r1["status"], "ok")
+                self.assertEqual(r1["installed"][0]["name"], "alpha")
+
+                # Conflict with --on-conflict skip preserves v1
+                b2 = io.StringIO()
+                with redirect_stdout(b2):
+                    self.assertEqual(
+                        skillctl.main(["--root", str(lib), "add", str(s2), "--on-conflict", "skip", "--json"]),
+                        0,
+                    )
+                r2 = json.loads(b2.getvalue())
+                self.assertEqual(r2["status"], "skipped")
+                self.assertEqual(len(r2["skipped"]), 1)
+                self.assertIn("# V1", (lib / "alpha" / "SKILL.md").read_text(encoding="utf-8"))
+
+                # Conflict with --on-conflict rename installs alpha-2 with rewritten frontmatter
+                b3 = io.StringIO()
+                with redirect_stdout(b3):
+                    self.assertEqual(
+                        skillctl.main(["--root", str(lib), "add", str(s2), "--on-conflict", "rename", "--json"]),
+                        0,
+                    )
+                r3 = json.loads(b3.getvalue())
+                self.assertEqual(r3["status"], "ok")
+                self.assertEqual(r3["installed"][0]["name"], "alpha-2")
+                self.assertTrue(r3["installed"][0]["renamed"])
+                self.assertIn("name: alpha-2", (lib / "alpha-2" / "SKILL.md").read_text(encoding="utf-8"))
+                self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
+            finally:
                 if old_state is None:
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
                 else:

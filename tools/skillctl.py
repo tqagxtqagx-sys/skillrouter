@@ -1508,13 +1508,45 @@ def stage_and_swap_skill_dir(src_dir: Path, dest: Path) -> None:
         shutil.rmtree(stage_parent, ignore_errors=True)
 
 
-def install_skill_dir(src_dir: Path, root: Path, target_folder: str, force: bool, dry_run: bool) -> Path:
+def _allocate_numbered_skill_name(
+    base_name: str,
+    lib_root: Path,
+    reserved_names: set[str],
+    reserved_folders: set[str],
+) -> str:
+    base = safe_target_name(base_name)
+    counter = 2
+    while True:
+        cand = safe_target_name(f"{base}-{counter}")
+        if cand not in reserved_names and cand not in reserved_folders and not (lib_root / cand).exists():
+            return cand
+        counter += 1
+
+
+def install_skill_dir(
+    src_dir: Path,
+    root: Path,
+    target_folder: str,
+    force: bool,
+    dry_run: bool,
+    *,
+    rewrite_frontmatter_name: str | None = None,
+) -> Path:
     dest = root / safe_target_name(target_folder)
     if dest.exists() and not force:
         raise FileExistsError(f"Skill already exists at {dest} (re-run with --force to replace)")
     if not dry_run:
         root.mkdir(parents=True, exist_ok=True)
         stage_and_swap_skill_dir(src_dir, dest)
+        if rewrite_frontmatter_name:
+            smd = dest / "SKILL.md"
+            if not smd.is_file():
+                for entry in dest.iterdir():
+                    if entry.is_file() and entry.name.lower() == "skill.md":
+                        smd = entry
+                        break
+            updated_txt = _rewrite_frontmatter_name(smd.read_text(encoding="utf-8"), rewrite_frontmatter_name)
+            atomic_write_text(smd, updated_txt)
     return dest
 
 
@@ -1525,6 +1557,9 @@ def install_skill_dir(src_dir: Path, root: Path, target_folder: str, force: bool
 def cmd_add(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
     local_path = Path(args.source).expanduser()
+    on_conflict = getattr(args, "on_conflict", "fail")
+    rewrite_name = bool(getattr(args, "rewrite_name", False))
+    json_out = bool(getattr(args, "json", False))
     tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
 
     source_type = "local"
@@ -1543,7 +1578,17 @@ def cmd_add(args: argparse.Namespace) -> int:
             clone_url, branch, subpath, skill_hint = parse_github_source(args.source)
             tmp_ctx = tempfile.TemporaryDirectory(prefix="skillctl-add-")
             repo_dir = Path(tmp_ctx.name) / "repo"
-            cmd = ["git", "clone", "--depth", "1"]
+            cmd = [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--no-recurse-submodules",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+            ]
             if branch:
                 cmd += ["--branch", branch]
             cmd += [clone_url, str(repo_dir)]
@@ -1606,9 +1651,13 @@ def cmd_add(args: argparse.Namespace) -> int:
 
         existing_records, _ = scan_library(root) if root.exists() else ([], [])
         existing_by_name = {r.name: r for r in existing_records if r.valid}
+        reserved_names: set[str] = set(existing_by_name.keys())
+        reserved_folders: set[str] = {p.name for p in root.iterdir()} if root.exists() else set()
 
         # Pass 1: Pre-validate entire batch BEFORE mutating disk
-        install_plan: list[tuple[str, str, Path]] = []
+        # Each tuple: (effective_name, original_fm_name, target_folder, sdir, rewrite_fm_to, renamed)
+        install_plan: list[tuple[str, str, str, Path, str | None, bool]] = []
+        skipped_items: list[dict[str, str]] = []
         batch_names: dict[str, str] = {}
         batch_folders: set[str] = set()
         allow_large = bool(getattr(args, "allow_large_files", False))
@@ -1616,57 +1665,116 @@ def cmd_add(args: argparse.Namespace) -> int:
         for disc_name, sdir in selected:
             fm_name, _ = validate_candidate_skill_dir(sdir, allow_large_files=allow_large)
             target_folder = safe_target_name(args.name if args.name else disc_name)
+            effective_name = target_folder if (args.name and rewrite_name) else fm_name
+            rewrite_to: str | None = effective_name if effective_name != fm_name else None
+            renamed = False
             dest = root / target_folder
 
-            if target_folder in batch_folders:
-                print(f"error: duplicate destination folder '{target_folder}' in install batch", file=sys.stderr)
-                return 1
-            if fm_name in batch_names and not args.allow_collision:
-                print(
-                    f"error: duplicate skill name '{fm_name}' within install batch "
-                    f"('{target_folder}' vs '{batch_names[fm_name]}')",
-                    file=sys.stderr,
+            folder_conflict = (dest.exists() and not args.force) or (target_folder in batch_folders)
+            name_conflict = False
+            conflict_reason = ""
+            if effective_name in batch_names and not args.allow_collision:
+                name_conflict = True
+                conflict_reason = (
+                    f"duplicate skill name '{effective_name}' within install batch "
+                    f"('{target_folder}' vs '{batch_names[effective_name]}')"
                 )
-                return 1
-            if fm_name in existing_by_name:
-                existing_rec = existing_by_name[fm_name]
+            elif effective_name in existing_by_name:
+                existing_rec = existing_by_name[effective_name]
                 if existing_rec.rel_dir != target_folder and not args.allow_collision:
-                    print(
-                        f"error: skill name '{fm_name}' collides with existing skill at "
-                        f"'{existing_rec.rel_skill_md}' (pass --allow-collision to override)",
-                        file=sys.stderr,
+                    name_conflict = True
+                    conflict_reason = (
+                        f"skill name '{effective_name}' collides with existing skill at "
+                        f"'{existing_rec.rel_skill_md}'"
                     )
-                    return 1
-            if dest.exists() and not args.force:
-                raise FileExistsError(f"Skill already exists at {dest} (re-run with --force to replace)")
+                elif not args.force:
+                    name_conflict = True
+                    conflict_reason = f"skill '{effective_name}' already exists at '{existing_rec.rel_skill_md}'"
+            elif folder_conflict:
+                conflict_reason = f"Skill already exists at {dest}"
 
-            batch_names[fm_name] = target_folder
+            if folder_conflict or name_conflict:
+                if on_conflict == "skip":
+                    skipped_items.append(
+                        {
+                            "name": effective_name,
+                            "reason": conflict_reason or f"skill '{effective_name}' already exists",
+                        }
+                    )
+                    continue
+                if on_conflict == "rename":
+                    new_name = _allocate_numbered_skill_name(
+                        target_folder,
+                        root,
+                        reserved_names | set(batch_names.keys()),
+                        reserved_folders | batch_folders,
+                    )
+                    target_folder = new_name
+                    effective_name = new_name
+                    rewrite_to = new_name
+                    renamed = True
+                    dest = root / target_folder
+                else:
+                    if target_folder in batch_folders:
+                        print(f"error: duplicate destination folder '{target_folder}' in install batch", file=sys.stderr)
+                        return 1
+                    if effective_name in batch_names and not args.allow_collision:
+                        print(f"error: {conflict_reason}", file=sys.stderr)
+                        return 1
+                    if effective_name in existing_by_name:
+                        existing_rec = existing_by_name[effective_name]
+                        if existing_rec.rel_dir != target_folder and not args.allow_collision:
+                            print(
+                                f"error: skill name '{effective_name}' collides with existing skill at "
+                                f"'{existing_rec.rel_skill_md}' (pass --allow-collision to override)",
+                                file=sys.stderr,
+                            )
+                            return 1
+                    if dest.exists() and not args.force:
+                        raise FileExistsError(f"Skill already exists at {dest} (re-run with --force to replace)")
+
+            batch_names[effective_name] = target_folder
             batch_folders.add(target_folder)
-            install_plan.append((fm_name, target_folder, sdir))
+            reserved_names.add(effective_name)
+            reserved_folders.add(target_folder)
+            install_plan.append((effective_name, fm_name, target_folder, sdir, rewrite_to, renamed))
 
         # Pass 2: Take backup once and install atomically
-        if not args.dry_run and root.exists():
-            replaced = [tf for _, tf, _ in install_plan if (root / tf).exists()]
+        if not args.dry_run and install_plan and root.exists():
+            replaced = [tf for _, _, tf, _, _, _ in install_plan if (root / tf).exists()]
             create_backup_snapshot(root, "add", rel_paths=replaced)
 
         overrides: dict[str, dict[str, Any]] = {}
-        for fm_name, target_folder, sdir in install_plan:
+        installed_items: list[dict[str, Any]] = []
+        for effective_name, fm_name, target_folder, sdir, rewrite_to, renamed in install_plan:
             dest = install_skill_dir(
                 sdir,
                 root=root,
                 target_folder=target_folder,
                 force=args.force,
                 dry_run=args.dry_run,
+                rewrite_frontmatter_name=rewrite_to,
             )
-            prefix = "[dry-run] would install" if args.dry_run else "installed"
-            print(f"{prefix}: {target_folder} -> {dest}")
+            installed_items.append(
+                {
+                    "name": effective_name,
+                    "original_name": fm_name,
+                    "folder": target_folder,
+                    "target_path": str(dest),
+                    "renamed": renamed,
+                }
+            )
+            if not json_out:
+                prefix = "[dry-run] would install" if args.dry_run else "installed"
+                rename_note = f" (renamed from {fm_name})" if renamed else ""
+                print(f"{prefix}: {target_folder} -> {dest}{rename_note}")
 
             rel_subpath = subpath
             if repo_dir is not None:
                 rel_in_repo = sdir.relative_to(repo_dir).as_posix()
                 rel_subpath = None if rel_in_repo == "." else rel_in_repo
 
-            overrides[fm_name] = {
+            overrides[effective_name] = {
                 "source_type": source_type,
                 "source": str(local_path.resolve()) if source_type == "local" else args.source,
                 "repo_url": clone_url,
@@ -1676,8 +1784,33 @@ def cmd_add(args: argparse.Namespace) -> int:
                 "updated_at": utc_now_iso(),
             }
 
-        if not args.dry_run:
+        if not args.dry_run and install_plan:
             sync_metadata_files(root, overrides=overrides, take_backup=False)
+
+        if not json_out:
+            for item in skipped_items:
+                print(f"skipped (conflict): {item['name']} ({item['reason']})")
+        else:
+            if args.dry_run:
+                status = "dry-run"
+            elif installed_items:
+                status = "ok"
+            else:
+                status = "skipped"
+            print(
+                json.dumps(
+                    {
+                        "status": status,
+                        "dry_run": bool(args.dry_run),
+                        "on_conflict": on_conflict,
+                        "library_root": str(root),
+                        "installed": installed_items,
+                        "skipped": skipped_items,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
 
         return 0
     except Exception as exc:
@@ -2894,9 +3027,13 @@ def _plan_json_mcp_update(
     server_name: str,
     binary_str: str,
     root_str: str,
+    *,
+    auto_ingest: bool = False,
 ) -> tuple[str, str]:
     """Safely plan an update to a JSON MCP config file while preserving all existing settings."""
     desired_args = ["--skills-dir", root_str]
+    if auto_ingest:
+        desired_args.append("--auto-ingest")
     if raw_text is None:
         data: dict[str, Any] = {
             "mcpServers": {
@@ -3342,9 +3479,13 @@ def _plan_toml_mcp_update(
     server_name: str,
     binary_str: str,
     root_str: str,
+    *,
+    auto_ingest: bool = False,
 ) -> tuple[str, str]:
     """Safely plan an update to Codex's TOML config while preserving comments and other tables."""
     desired_args = ["--skills-dir", root_str]
+    if auto_ingest:
+        desired_args.append("--auto-ingest")
     key_fmt = _toml_format_key(server_name)
     header_line = f"[mcp_servers.{key_fmt}]"
     cmd_line = f"command = {_toml_quote_str(binary_str)}"
@@ -3487,6 +3628,8 @@ def _print_connect_report(report: dict[str, Any]) -> None:
     print(f"SkillRouter Connect [{mode_label}]")
     print(f"  Client selector:   {report['client_selector']}")
     print(f"  Server name:       {report['server_name']}")
+    auto_ingest_label = "enabled (--auto-ingest)" if report.get("auto_ingest") else "disabled (default)"
+    print(f"  Auto-ingest:       {auto_ingest_label}")
     bin_note = "" if report["binary_exists"] else " [warning: binary not found yet]"
     lib_note = "" if report["library_exists"] else " [warning: directory not found yet]"
     print(f"  SkillRouter bin:   {report['binary']}{bin_note}")
@@ -3536,6 +3679,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
     is_apply = bool(args.apply)
     client_selector = args.client
     server_name = args.server_name
+    auto_ingest = bool(getattr(args, "auto_ingest", False))
     library_root = Path(args.connect_root or args.library or args.root).expanduser().resolve()
     binary_path = resolve_skillrouter_binary(args.binary, home=home)
 
@@ -3584,9 +3728,13 @@ def cmd_connect(args: argparse.Namespace) -> int:
 
             raw_text = cfg_path.read_text(encoding="utf-8") if existed else None
             if spec.fmt == "json":
-                action, new_text = _plan_json_mcp_update(raw_text, server_name, binary_str, root_str)
+                action, new_text = _plan_json_mcp_update(
+                    raw_text, server_name, binary_str, root_str, auto_ingest=auto_ingest
+                )
             elif spec.fmt == "toml":
-                action, new_text = _plan_toml_mcp_update(raw_text, server_name, binary_str, root_str)
+                action, new_text = _plan_toml_mcp_update(
+                    raw_text, server_name, binary_str, root_str, auto_ingest=auto_ingest
+                )
             else:
                 raise ValueError(f"Unsupported config format: {spec.fmt}")
 
@@ -3612,6 +3760,7 @@ def cmd_connect(args: argparse.Namespace) -> int:
         "mode": "apply" if is_apply else "dry-run",
         "client_selector": client_selector,
         "server_name": server_name,
+        "auto_ingest": auto_ingest,
         "binary": binary_str,
         "binary_exists": binary_path.is_file(),
         "library_root": root_str,
@@ -4091,6 +4240,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="skillrouter",
         help="MCP server key name (default: skillrouter)",
     )
+    p_conn.add_argument(
+        "--auto-ingest",
+        action="store_true",
+        default=False,
+        help="Enable optional --auto-ingest flag in MCP server args (default: false; omitting removes it on update)",
+    )
     p_conn.add_argument("--json", action="store_true", help="Output JSON report")
     p_conn.set_defaults(func=cmd_connect)
 
@@ -4100,11 +4255,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument("--skill", action="append", default=[], help="Specific skill name(s) to install")
     p_add.add_argument("--all", action="store_true", help="Install all skills found in a multi-skill source")
     p_add.add_argument("--name", help="Override destination folder name (single skill only)")
+    p_add.add_argument("--rewrite-name", action="store_true", help="Rewrite SKILL.md frontmatter name to match --name")
+    p_add.add_argument(
+        "--on-conflict",
+        choices=["fail", "skip", "rename"],
+        default="fail",
+        help="Conflict policy when target skill already exists (default: fail)",
+    )
     p_add.add_argument("--force", action="store_true", help="Overwrite if destination folder already exists")
     p_add.add_argument("--allow-collision", action="store_true", help="Allow duplicate frontmatter name")
     p_add.add_argument("--allow-large-files", action="store_true", help="Allow installing files larger than 25 MB")
     p_add.add_argument("--list", action="store_true", help="List available skills in source without installing")
     p_add.add_argument("--dry-run", action="store_true", help="Validate without writing files")
+    p_add.add_argument("--json", action="store_true", help="Output JSON summary")
     p_add.set_defaults(func=cmd_add)
 
     # update

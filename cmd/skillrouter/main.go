@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/mhingston/skillrouter/internal/embed"
 	"github.com/mhingston/skillrouter/internal/search"
@@ -33,11 +34,16 @@ func main() {
 	embeddingURL := flag.String("embedding-url", env("SKILLROUTER_EMBEDDING_URL", ""), "OpenAI-compatible embeddings endpoint; unset for local lexical retrieval")
 	embeddingModel := flag.String("embedding-model", env("SKILLROUTER_EMBEDDING_MODEL", ""), "embedding model name")
 	maxBytes := flag.Int64("max-file-bytes", 1<<20, "maximum SKILL.md/resource file size")
+	autoIngest := flag.Bool("auto-ingest", false, "periodically ingest newly installed skills from native agent folders into the primary root (opt-in; default false)")
+	autoIngestInterval := flag.Duration("auto-ingest-interval", server.DefaultAutoIngestInterval, "polling interval for --auto-ingest (default 30s)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *showVersion {
 		fmt.Println(server.Version)
 		return
+	}
+	if *autoIngest && *autoIngestInterval <= 0 {
+		log.Fatal("--auto-ingest-interval must be positive")
 	}
 	if len(dirs) == 0 {
 		if raw := os.Getenv("SKILLROUTER_SKILLS_DIRS"); raw != "" {
@@ -65,9 +71,35 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ingestDone := startAutoIngestIfEnabled(ctx, engine, *autoIngest, *autoIngestInterval, nil, log.Default())
 	if err := engine.MCPServer().Run(ctx, &mcp.StdioTransport{}); err != nil && ctx.Err() == nil {
 		log.Fatalf("serve MCP: %v", err)
 	}
+	stop()
+	if ingestDone != nil {
+		<-ingestDone
+	}
+}
+
+func startAutoIngestIfEnabled(ctx context.Context, engine *server.Engine, enabled bool, interval time.Duration, watchDirs []string, logger *log.Logger) <-chan struct{} {
+	if !enabled {
+		return nil
+	}
+	if logger == nil {
+		logger = log.Default()
+	}
+	ingestor := engine.NewAutoIngestor(server.AutoIngestConfig{
+		Interval:  interval,
+		WatchDirs: watchDirs,
+		Logger:    logger,
+	})
+	logger.Printf("auto-ingest enabled (interval=%s)", interval)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ingestor.Run(ctx)
+	}()
+	return done
 }
 
 func env(name, fallback string) string {

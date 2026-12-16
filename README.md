@@ -78,6 +78,8 @@ Each figure below is scoped to its specific operation rather than a blanket clai
   - **Unique skills:** Copies cleanly to your central library and updates metadata.
   - **Identical duplicates** (same name & SHA-256): Packs into a verified `.tar.gz` archive **first**, then removes legacy duplicates (no blind deletion).
   - **Conflicts** (same name, different content): Never auto-deleted—reports clearly and supports `--on-conflict skip`, `--on-conflict keep-both`, or interactive `--on-conflict ask`.
+- **Direct MCP skill installation (`install_skill`):** Install validated skills straight from GitHub (`https://github.com/owner/repo` or `/tree/...`) or local folders into your primary central library via MCP, with `dry_run`, conflict safety (`skip` or `rename`), automatic metadata sync, and instant index reload—never executing scripts inside skills.
+- **Optional background auto-ingest (`--auto-ingest`):** Opt-in polling watcher (default `false`, `--auto-ingest-interval 30s`, pure Go stdlib with `CGO_ENABLED=0`) that safely migrates newly installed skills from native agent folders into your central library with verified `.tar.gz` backups while strictly protecting `.system`, `find-skills`, symlinks, and conflicts.
 - **Integrity & strict health checks (`skillctl doctor --strict`):** Validates YAML frontmatter, shadowed names, broken relative links, dangling symlinks, clutter (`__pycache__`, `.DS_Store`), >25 MB asset pins, and lockfile/inventory/routing sync.
 
 ---
@@ -105,9 +107,11 @@ Detect only the AI agents actually installed on your machine (**Claude Code, Cod
 ```bash
 skillctl connect --client auto --dry-run   # Preview detected clients (0 files modified)
 skillctl connect --client auto --apply     # Back up configs and connect detected agents
+# Optional: pass --auto-ingest to enable background auto-ingest from native agent skill dirs
+skillctl connect --client auto --auto-ingest --dry-run
 ```
 
-*(You can also target one client with `--client claude|codex|cursor|gemini|antigravity`, or pass custom `--root` / `--binary` paths.)*
+*(You can also target one client with `--client claude|codex|cursor|gemini|antigravity`, pass custom `--root` / `--binary` paths, or re-run without `--auto-ingest` to turn it back off.)*
 
 #### 2. One-Line CLI Commands (Claude Code & Codex)
 
@@ -190,6 +194,7 @@ python3 tools/skillctl.py --root /tmp/demo-skills doctor --strict
 | `search_skills(query, limit?)` | Search the catalogue and return up to 5–10 compact 1-line candidates (abstains on off-topic/vague queries). |
 | `read_skill(name, include_resources?, resource_prefix?, resource_limit?)` | Load one selected `SKILL.md` body plus compact `resource_count` and `resource_dirs`. |
 | `read_resource(name, path, start_line?, end_line?, max_lines?, limit?, offset?)` | Read a bounded line slice (default 200 lines, cap 400 / 32 KiB) or paginate a resource directory (`path="."` or `"references/"`). |
+| `install_skill(source, name?, dry_run?, on_conflict?)` | Install a validated skill from GitHub or a local folder into the primary central SkillLibrary (`on_conflict`: `skip` default or `rename`), sync metadata, and reload immediately. |
 | `health()` | Report skill count, search mode, shadowed collisions, invalid skills, and disk drift status. |
 | `reindex()` | Force a rescan and rebuild of the in-memory index. |
 
@@ -200,7 +205,7 @@ python3 tools/skillctl.py --root /tmp/demo-skills doctor --strict
 | `skillctl init --library <path>` | Create clean `INVENTORY.md`, `ROUTING.md`, `skills.lock.json`, and `.gitignore`. |
 | `skillctl migrate --dry-run` | Preview native folder migration (unique, identical duplicates, conflicts, `.system` skipped). |
 | `skillctl migrate --apply` | Copy unique skills, archive (`.tar.gz`) & remove identical duplicates, protect conflicts (`--on-conflict skip\|keep-both\|ask`). |
-| `skillctl connect --client auto --dry-run \| --apply` | Auto-detect installed agents (Claude Code, Codex, Cursor, Gemini CLI, Antigravity), back up configs, and wire `skillrouter` safely. |
+| `skillctl connect --client auto [--auto-ingest] --dry-run \| --apply` | Auto-detect installed agents (Claude Code, Codex, Cursor, Gemini CLI, Antigravity), back up configs, and wire `skillrouter` safely (optionally enabling `--auto-ingest`). |
 | `skillctl add <source>` | Install validated skill(s) from a local folder or GitHub repository (`owner/repo`, `owner/repo@skill`, URL). |
 | `skillctl update --all \| <name>` | Update GitHub-tracked skills recorded in `skills.lock.json` via atomic stage-and-swap. |
 | `skillctl remove <name>` | Remove a skill after taking an automatic off-tree backup snapshot. |
@@ -230,7 +235,8 @@ If the endpoint becomes unavailable, SkillRouter degrades gracefully to local le
 
 ## Security Model & Testing
 
-- **Read-only runtime:** `skillrouter` treats skills as data, never executes scripts, ignores symlinked skill/resource files, re-verifies path containment on every read, and enforces file/response size caps.
+- **Safe runtime & guarded installation:** `skillrouter` treats skills as data, never executes scripts inside skills, rejects path traversal and escaping symlinks during `install_skill` and `--auto-ingest`, re-verifies path containment on every read, and enforces file/response size caps.
+- **Opt-in auto-ingest:** `--auto-ingest` is disabled by default (`--auto-ingest=false`); when explicitly enabled (`--auto-ingest-interval`, default `30s`), it protects `.system`, `find-skills`, symlinks, and conflicts while archiving migrated copies before pruning.
 - **Verified prebuilt releases & no blind deletion:** `install.sh` enforces SHA-256 verification against `checksums.txt` before installing; `skillctl` takes off-tree snapshots before mutations and writes verified `.tar.gz` archives before removing identical duplicates.
 
 Run the test suite (Go 1.25+ for engine development tests; Python 3.10+ for CLI tests):

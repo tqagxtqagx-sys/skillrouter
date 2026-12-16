@@ -1,0 +1,470 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func testSkillctlCmd(t *testing.T) []string {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed locating test file path")
+	}
+	script := filepath.Join(filepath.Dir(thisFile), "..", "..", "tools", "skillctl.py")
+	if _, err := os.Stat(script); err != nil {
+		t.Fatalf("tools/skillctl.py not found at %s: %v", script, err)
+	}
+	pyBin, err := findPythonBinary()
+	if err != nil {
+		t.Skipf("python3 not available: %v", err)
+	}
+	return []string{pyBin, "-B", script}
+}
+
+func runTestSkillctl(t *testing.T, cmdPrefix []string, args ...string) string {
+	t.Helper()
+	full := append([]string{}, cmdPrefix[1:]...)
+	full = append(full, args...)
+	cmd := exec.Command(cmdPrefix[0], full...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("skillctl %v failed: %v\n%s", args, err, string(out))
+	}
+	return string(out)
+}
+
+func writeTestSkill(t *testing.T, dir, name, desc, body string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\nname: " + name + "\ndescription: " + desc + "\n---\n\n" + body + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstructionsAndToolRegistrationIncludeInstallSkill(t *testing.T) {
+	if !strings.Contains(Instructions, "install_skill") {
+		t.Fatalf("expected Instructions to mention install_skill, got: %s", Instructions)
+	}
+	root := t.TempDir()
+	engine, err := NewEngine([]string{root}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify MCP wire registration exposes install_skill tool cleanly.
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srvErr := make(chan error, 1)
+	go func() {
+		srvErr <- engine.MCPServer().Run(ctx, serverTransport)
+	}()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatalf("connect in-memory MCP client: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("ListTools failed: %v", err)
+	}
+	found := false
+	for _, tool := range toolsRes.Tools {
+		if tool.Name == "install_skill" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected install_skill in MCP ListTools, got %d tools", len(toolsRes.Tools))
+	}
+	cancel()
+	<-srvErr
+}
+
+func TestValidateInstallSourceAcceptsSafeGitHubSources(t *testing.T) {
+	valid := []string{
+		"https://github.com/example-org/agent-skills",
+		"https://github.com/example-org/agent-skills.git",
+		"https://github.com/example-org/agent-skills/tree/main",
+		"https://github.com/example-org/agent-skills/tree/main/skills/my-skill",
+		"example-org/agent-skills",
+		"example-org/agent-skills@my-skill",
+		"example-org/agent-skills/skills/my-skill",
+	}
+	for _, src := range valid {
+		norm, isLocal, err := validateInstallSource(src)
+		if err != nil {
+			t.Fatalf("expected %q to be accepted, got err=%v", src, err)
+		}
+		if isLocal || norm != src {
+			t.Fatalf("unexpected validation result for %q: norm=%q isLocal=%v", src, norm, isLocal)
+		}
+	}
+}
+
+func TestInstallSkillSuccessDryRunConflictRenameAndReload(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+
+	lib := filepath.Join(tmp, "CentralLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", lib)
+
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	// Prepare candidate local skill with an executable script that MUST NEVER run.
+	marker := filepath.Join(tmp, "should-never-exist")
+	srcV1 := filepath.Join(tmp, "incoming", "deploy-helper")
+	writeTestSkill(t, srcV1, "deploy-helper", "Automate safe staging deployments", "# Deploy Helper v1")
+	scriptsDir := filepath.Join(srcV1, "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptBody := "#!/usr/bin/env sh\ntouch " + marker + "\n"
+	if err := os.WriteFile(filepath.Join(scriptsDir, "install.sh"), []byte(scriptBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. dry_run=true previews without writing files or reloading.
+	_, dryOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
+		Source: srcV1,
+		DryRun: true,
+	})
+	if err != nil {
+		t.Fatalf("dry_run install_skill failed: %v", err)
+	}
+	if !dryOut.DryRun || dryOut.Status != "dry-run" || len(dryOut.Installed) != 1 || dryOut.Reloaded {
+		t.Fatalf("unexpected dry_run output: %+v", dryOut)
+	}
+	if _, err := os.Stat(filepath.Join(lib, "deploy-helper")); !os.IsNotExist(err) {
+		t.Fatal("dry_run must not write files to library")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("candidate skill script must never execute")
+	}
+
+	// 2. Real install succeeds, updates metadata, reloads index immediately, and passes doctor --strict.
+	_, okOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
+		Source: srcV1,
+	})
+	if err != nil {
+		t.Fatalf("install_skill failed: %v", err)
+	}
+	if okOut.Status != "ok" || !okOut.Reloaded || okOut.TotalSkills != 1 || len(okOut.Installed) != 1 {
+		t.Fatalf("unexpected install output: %+v", okOut)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("candidate skill script must never execute during install")
+	}
+
+	// Immediately searchable and readable without manual reindex.
+	_, searchOut, err := engine.searchSkills(context.Background(), nil, searchInput{Query: "staging deployments"})
+	if err != nil || len(searchOut.Candidates) == 0 || searchOut.Candidates[0].Name != "deploy-helper" {
+		t.Fatalf("expected newly installed skill in search_skills, got %+v err=%v", searchOut, err)
+	}
+	_, readOut, err := engine.readSkill(context.Background(), nil, readSkillInput{Name: "deploy-helper"})
+	if err != nil || !strings.Contains(readOut.Instructions, "Deploy Helper v1") {
+		t.Fatalf("expected newly installed skill in read_skill, got %+v err=%v", readOut, err)
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+
+	// 3. Conflict with default on_conflict="skip" must NOT overwrite existing skill.
+	srcV2 := filepath.Join(tmp, "incoming-v2", "deploy-helper")
+	writeTestSkill(t, srcV2, "deploy-helper", "Conflicting staging helper v2", "# Deploy Helper v2")
+
+	_, skipOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
+		Source: srcV2,
+	})
+	if err != nil {
+		t.Fatalf("conflict skip failed: %v", err)
+	}
+	if skipOut.Status != "skipped" || len(skipOut.Skipped) != 1 || len(skipOut.Installed) != 0 || skipOut.Reloaded {
+		t.Fatalf("unexpected skip output: %+v", skipOut)
+	}
+	_, readV1Again, err := engine.readSkill(context.Background(), nil, readSkillInput{Name: "deploy-helper"})
+	if err != nil || !strings.Contains(readV1Again.Instructions, "Deploy Helper v1") {
+		t.Fatalf("existing skill was unexpectedly modified: %+v err=%v", readV1Again, err)
+	}
+
+	// 4. Conflict with on_conflict="rename" saves disambiguated copy and keeps doctor --strict passing.
+	_, renameOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
+		Source:     srcV2,
+		OnConflict: "rename",
+	})
+	if err != nil {
+		t.Fatalf("conflict rename failed: %v", err)
+	}
+	if renameOut.Status != "ok" || !renameOut.Reloaded || len(renameOut.Installed) != 1 || !renameOut.Installed[0].Renamed {
+		t.Fatalf("unexpected rename output: %+v", renameOut)
+	}
+	renamedName := renameOut.Installed[0].Name
+	if renamedName != "deploy-helper-2" {
+		t.Fatalf("expected deploy-helper-2, got %q", renamedName)
+	}
+	_, readRenamed, err := engine.readSkill(context.Background(), nil, readSkillInput{Name: renamedName})
+	if err != nil || !strings.Contains(readRenamed.Instructions, "Deploy Helper v2") {
+		t.Fatalf("expected renamed skill readable immediately, got %+v err=%v", readRenamed, err)
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+
+	// 5. Custom name installs cleanly under custom name and stays searchable/readable.
+	srcCustom := filepath.Join(tmp, "incoming-custom", "orig-name")
+	writeTestSkill(t, srcCustom, "orig-name", "Custom named workflow", "# Custom Body")
+	_, customOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
+		Source: srcCustom,
+		Name:   "my-custom-skill",
+	})
+	if err != nil {
+		t.Fatalf("custom name install failed: %v", err)
+	}
+	if len(customOut.Installed) != 1 || customOut.Installed[0].Name != "my-custom-skill" {
+		t.Fatalf("unexpected custom install output: %+v", customOut)
+	}
+	_, readCustom, err := engine.readSkill(context.Background(), nil, readSkillInput{Name: "my-custom-skill"})
+	if err != nil || !strings.Contains(readCustom.Instructions, "Custom Body") {
+		t.Fatalf("expected custom skill readable, got %+v err=%v", readCustom, err)
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+}
+
+func TestInstallSkillRejectsUnsafeInputs(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+
+	lib := filepath.Join(tmp, "CentralLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", lib)
+
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	// External symlink escaping skill dir must be rejected.
+	outsideFile := filepath.Join(tmp, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	escapingSkill := filepath.Join(tmp, "escaping-skill")
+	writeTestSkill(t, escapingSkill, "escaping-skill", "Bad skill with symlink", "# Bad")
+	if err := os.Symlink(outsideFile, filepath.Join(escapingSkill, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Symlinked SKILL.md must be rejected.
+	symlinkSkill := filepath.Join(tmp, "symlink-skill")
+	if err := os.MkdirAll(symlinkSkill, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(symlinkSkill, "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid skill to test invalid name/on_conflict rejection.
+	validSkill := filepath.Join(tmp, "valid-skill")
+	writeTestSkill(t, validSkill, "valid-skill", "Valid skill", "# Valid")
+
+	cases := []struct {
+		label string
+		in    installSkillInput
+	}{
+		{"empty source", installSkillInput{Source: ""}},
+		{"relative path traversal", installSkillInput{Source: "../../../etc/passwd"}},
+		{"embedded path traversal", installSkillInput{Source: filepath.Join(tmp, "valid-skill") + "/../../etc"}},
+		{"github url path traversal", installSkillInput{Source: "https://github.com/org/repo/tree/main/../../etc"}},
+		{"file url scheme", installSkillInput{Source: "file:///etc/passwd"}},
+		{"http non-https url", installSkillInput{Source: "http://github.com/org/repo"}},
+		{"non-github host", installSkillInput{Source: "https://evil.example/org/repo"}},
+		{"git ext helper", installSkillInput{Source: "ext::sh -c id"}},
+		{"flag injection source", installSkillInput{Source: "--upload-pack=evil"}},
+		{"ssh url", installSkillInput{Source: "git@github.com:org/repo"}},
+		{"escaping symlink inside skill", installSkillInput{Source: escapingSkill}},
+		{"symlinked SKILL.md", installSkillInput{Source: symlinkSkill}},
+		{"path traversal in name", installSkillInput{Source: validSkill, Name: "../escape"}},
+		{"slash in name", installSkillInput{Source: validSkill, Name: "foo/bar"}},
+		{"underscore prefix name", installSkillInput{Source: validSkill, Name: "_plugins"}},
+		{"flag injection in name", installSkillInput{Source: validSkill, Name: "--force"}},
+		{"disallowed on_conflict force", installSkillInput{Source: validSkill, OnConflict: "force"}},
+		{"disallowed on_conflict overwrite", installSkillInput{Source: validSkill, OnConflict: "overwrite"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.label, func(t *testing.T) {
+			if _, _, err := engine.installSkill(context.Background(), nil, tc.in); err == nil {
+				t.Fatalf("expected error for %s (%+v), got nil", tc.label, tc.in)
+			}
+		})
+	}
+}
+
+func TestAutoIngestSafeMigrationProtectionsConflictSymlinksAndConcurrency(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+
+	lib := filepath.Join(tmp, "CentralLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", lib)
+	writeTestSkill(t, filepath.Join(lib, "shared-skill"), "shared-skill", "Central version", "# Central v1")
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "sync-all")
+
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	claudeSkills := filepath.Join(tmp, "home", ".claude", "skills")
+	codexSkills := filepath.Join(tmp, "home", ".codex", "skills")
+	agSkills := filepath.Join(tmp, "home", ".gemini", "antigravity", "skills")
+	for _, d := range []string{claudeSkills, codexSkills, agSkills} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Unique brand-new skill -> MUST be ingested, archived, pruned from agent dir, and reloaded.
+	writeTestSkill(t, filepath.Join(claudeSkills, "auto-ingested"), "auto-ingested", "Fresh agent skill", "# Auto Ingested Body")
+
+	// 2. Protected .system skill -> MUST remain untouched and NOT copied.
+	writeTestSkill(t, filepath.Join(codexSkills, ".system", "codex-builtin"), "codex-builtin", "Protected system skill", "# System")
+
+	// 3. Protected bootstrap skill (find-skills) -> MUST remain untouched and NOT copied.
+	writeTestSkill(t, filepath.Join(claudeSkills, "find-skills"), "find-skills", "Bootstrap finder", "# Find Skills")
+
+	// 4. Conflicting skill (same name, different content) -> MUST NOT overwrite central copy or delete legacy copy.
+	writeTestSkill(t, filepath.Join(codexSkills, "shared-skill"), "shared-skill", "Agent conflict version", "# Conflict v2")
+
+	// 5. Symlinks pointing outside and into central library -> MUST NOT be followed, touched, or copied.
+	outsideSkill := filepath.Join(tmp, "outside-target")
+	writeTestSkill(t, outsideSkill, "outside-target", "External target", "# External")
+	symOutside := filepath.Join(agSkills, "sym-outside")
+	if err := os.Symlink(outsideSkill, symOutside); err != nil {
+		t.Fatal(err)
+	}
+	symToLib := filepath.Join(agSkills, "sym-to-lib")
+	if err := os.Symlink(filepath.Join(lib, "shared-skill"), symToLib); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	ingestor := engine.NewAutoIngestor(AutoIngestConfig{
+		Interval:  time.Second,
+		WatchDirs: []string{claudeSkills, codexSkills, agSkills, lib}, // lib overlaps root and MUST be skipped
+		Logger:    log.New(&logBuf, "", 0),
+	})
+
+	// RunOnce ingests brand-new skill safely.
+	res, err := ingestor.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if !res.Reloaded || len(res.Copied) != 1 || res.Copied[0] != "auto-ingested" {
+		t.Fatalf("unexpected RunOnce result: %+v\nlogs:\n%s", res, logBuf.String())
+	}
+	if res.ArchivePath == "" {
+		t.Fatal("expected safety archive path when pruning migrated legacy copy")
+	}
+	if _, err := os.Stat(res.ArchivePath); err != nil {
+		t.Fatalf("expected safety archive on disk at %s: %v", res.ArchivePath, err)
+	}
+
+	// Ingested skill removed from agent dir and immediately readable via MCP.
+	if _, err := os.Stat(filepath.Join(claudeSkills, "auto-ingested")); !os.IsNotExist(err) {
+		t.Fatal("expected migrated unique skill to be pruned from agent dir after backup archive")
+	}
+	_, readNew, err := engine.readSkill(context.Background(), nil, readSkillInput{Name: "auto-ingested"})
+	if err != nil || !strings.Contains(readNew.Instructions, "Auto Ingested Body") {
+		t.Fatalf("expected auto-ingested skill readable immediately, got %+v err=%v", readNew, err)
+	}
+
+	// Protected .system and find-skills remain untouched and absent from central library.
+	if _, err := os.Stat(filepath.Join(codexSkills, ".system", "codex-builtin", "SKILL.md")); err != nil {
+		t.Fatal(".system skill was unexpectedly modified or removed")
+	}
+	if _, err := os.Stat(filepath.Join(lib, "codex-builtin")); !os.IsNotExist(err) {
+		t.Fatal(".system skill must never be copied into central library")
+	}
+	if _, err := os.Stat(filepath.Join(claudeSkills, "find-skills", "SKILL.md")); err != nil {
+		t.Fatal("find-skills bootstrap skill was unexpectedly removed")
+	}
+	if _, err := os.Stat(filepath.Join(lib, "find-skills")); !os.IsNotExist(err) {
+		t.Fatal("find-skills bootstrap skill must never be copied into central library")
+	}
+
+	// Symlinks untouched and never copied.
+	if info, err := os.Lstat(symOutside); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("external symlink must remain untouched")
+	}
+	if info, err := os.Lstat(symToLib); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatal("library symlink must remain untouched")
+	}
+	if _, err := os.Stat(filepath.Join(lib, "outside-target")); !os.IsNotExist(err) {
+		t.Fatal("external symlink target must never be copied into central library")
+	}
+
+	// Conflicting skill preserved intact in BOTH central library and agent dir.
+	_, readShared, err := engine.readSkill(context.Background(), nil, readSkillInput{Name: "shared-skill"})
+	if err != nil || !strings.Contains(readShared.Instructions, "Central v1") {
+		t.Fatalf("central conflicting skill was overwritten: %+v err=%v", readShared, err)
+	}
+	if _, err := os.Stat(filepath.Join(codexSkills, "shared-skill", "SKILL.md")); err != nil {
+		t.Fatal("conflicting agent skill must never be deleted")
+	}
+	if len(res.ConflictsSkipped) != 1 || res.ConflictsSkipped[0] != "shared-skill" {
+		t.Fatalf("expected shared-skill in ConflictsSkipped, got %+v", res.ConflictsSkipped)
+	}
+
+	// Strict doctor passes cleanly after auto-ingest.
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+
+	// Logs report ingested skill and skipped conflict.
+	logs := logBuf.String()
+	if !strings.Contains(logs, `ingested skill "auto-ingested"`) || !strings.Contains(logs, `skipped conflicting skill "shared-skill"`) {
+		t.Fatalf("expected clear stderr logs, got:\n%s", logs)
+	}
+
+	// Second RunOnce with no disk changes skips without spawning skillctl or repeating work.
+	res2, err := ingestor.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("second RunOnce failed: %v", err)
+	}
+	if !res2.SkippedNoChanges {
+		t.Fatalf("expected SkippedNoChanges on unchanged watch dirs, got %+v", res2)
+	}
+
+	// Concurrent RunOnce calls stay race-free (mutex prevents overlap).
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = ingestor.RunOnce(context.Background())
+		}()
+	}
+	wg.Wait()
+}

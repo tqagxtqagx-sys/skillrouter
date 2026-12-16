@@ -13,14 +13,15 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-var Version = "0.4.0"
+var Version = "0.5.0"
 
 const defaultStatTTL = 2 * time.Second
 
 const Instructions = `SkillRouter provides a near-zero-token Progressive Disclosure Agent Skills catalogue.
 1. Call search_skills with specific English task intent keywords (returns compact 1-line summaries).
 2. Call read_skill for the single chosen skill (loads SKILL.md instructions only, plus compact resource counts/directories).
-3. Call read_resource only when a specific referenced file or directory listing (path="." or "references/") is needed; use start_line/end_line for large files.`
+3. Call read_resource only when a specific referenced file or directory listing (path="." or "references/") is needed; use start_line/end_line for large files.
+4. When the user asks to install or add a new skill (from GitHub or a local path), call install_skill directly so it is validated and stored in the central SkillLibrary instead of native agent directories.`
 
 const findSkillsURI = "skillrouter://find-skills"
 
@@ -34,12 +35,14 @@ const findSkillsContent = `# Find skills (Progressive Disclosure)
 type Engine struct {
 	mu          sync.RWMutex
 	reloadMu    sync.Mutex
+	mutateMu    sync.Mutex
 	refreshSF   singleflight.Group
 	statTTL     time.Duration
 	lastChecked time.Time
 	roots       []string
 	maxBytes    int64
 	embedder    search.Embedder
+	skillctlCmd []string
 	snapshot    *catalog.Snapshot
 	index       *search.Index
 }
@@ -62,6 +65,19 @@ func NewEngine(roots []string, maxBytes int64, embedder search.Embedder) (*Engin
 
 func (e *Engine) reload() error {
 	return e.reloadLocked(true)
+}
+
+// SetSkillctlCommand overrides the skillctl command invocation (primarily for testing).
+func (e *Engine) SetSkillctlCommand(cmd []string) {
+	e.mu.Lock()
+	e.skillctlCmd = append([]string(nil), cmd...)
+	e.mu.Unlock()
+}
+
+func (e *Engine) getSkillctlCommand() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return append([]string(nil), e.skillctlCmd...)
 }
 
 func (e *Engine) reloadLocked(force bool) error {
@@ -181,6 +197,38 @@ type reindexOutput struct {
 	Mode   string `json:"mode"`
 }
 
+type installSkillInput struct {
+	Source     string `json:"source" jsonschema:"GitHub repository/tree URL (or owner/repo) or local skill directory path"`
+	Name       string `json:"name,omitempty" jsonschema:"Optional custom name for the installed skill"`
+	DryRun     bool   `json:"dry_run,omitempty" jsonschema:"Preview installation without modifying files (default false)"`
+	OnConflict string `json:"on_conflict,omitempty" jsonschema:"Conflict policy when a skill already exists: 'skip' (default) or 'rename'"`
+}
+
+type installedSkillEntry struct {
+	Name         string `json:"name"`
+	OriginalName string `json:"original_name,omitempty"`
+	Folder       string `json:"folder,omitempty"`
+	TargetPath   string `json:"target_path,omitempty"`
+	Renamed      bool   `json:"renamed,omitempty"`
+}
+
+type skippedSkillEntry struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+type installSkillOutput struct {
+	Status      string                `json:"status"`
+	DryRun      bool                  `json:"dry_run,omitempty"`
+	OnConflict  string                `json:"on_conflict"`
+	LibraryRoot string                `json:"library_root"`
+	Installed   []installedSkillEntry `json:"installed,omitempty"`
+	Skipped     []skippedSkillEntry   `json:"skipped,omitempty"`
+	Reloaded    bool                  `json:"reloaded,omitempty"`
+	TotalSkills int                   `json:"total_skills,omitempty"`
+	Message     string                `json:"message,omitempty"`
+}
+
 func (e *Engine) MCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "skillrouter", Version: Version}, &mcp.ServerOptions{Instructions: Instructions})
 	s.AddResource(&mcp.Resource{URI: findSkillsURI, Name: "find-skills", Description: "Bootstrap guidance for Progressive Disclosure Agent Skill discovery through SkillRouter.", MIMEType: "text/markdown"}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
@@ -191,6 +239,7 @@ func (e *Engine) MCPServer() *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "read_resource", Description: "Read a bounded line range of a skill resource (default 200 lines, cap 400 / 32KiB) or list a resource directory (path='.' or 'references/', cap 50)."}, e.readResource)
 	mcp.AddTool(s, &mcp.Tool{Name: "health", Description: "Report catalogue health, search mode, collisions, and whether skills changed on disk since the current index was built."}, e.health)
 	mcp.AddTool(s, &mcp.Tool{Name: "reindex", Description: "Rescan configured skill roots and rebuild the in-memory retrieval index."}, e.reindex)
+	mcp.AddTool(s, &mcp.Tool{Name: "install_skill", Description: "Install a validated Agent Skill from GitHub or a local directory into the primary central SkillLibrary (updates lockfile/inventory/routing and reloads index; never overwrites silently)."}, e.installSkill)
 	return s
 }
 
@@ -389,6 +438,97 @@ func (e *Engine) reindex(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) 
 	}
 	e.mu.RUnlock()
 	return nil, reindexOutput{Status: "ok", Skills: count, Mode: mode}, nil
+}
+
+func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input installSkillInput) (*mcp.CallToolResult, installSkillOutput, error) {
+	if len(e.roots) == 0 {
+		return nil, installSkillOutput{}, fmt.Errorf("no primary skills root configured")
+	}
+	source, _, err := validateInstallSource(input.Source)
+	if err != nil {
+		return nil, installSkillOutput{}, err
+	}
+	customName, err := validateInstallName(input.Name)
+	if err != nil {
+		return nil, installSkillOutput{}, err
+	}
+	onConflict, err := validateOnConflict(input.OnConflict)
+	if err != nil {
+		return nil, installSkillOutput{}, err
+	}
+
+	cmdPrefix, err := ResolveSkillctl(e.getSkillctlCommand())
+	if err != nil {
+		return nil, installSkillOutput{}, err
+	}
+
+	primaryRoot := e.roots[0]
+	args := []string{"--root", primaryRoot, "add", source, "--on-conflict", onConflict, "--json"}
+	if customName != "" {
+		args = append(args, "--name", customName, "--rewrite-name")
+	}
+	if input.DryRun {
+		args = append(args, "--dry-run")
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, installSkillTimeout)
+	defer cancel()
+
+	e.mutateMu.Lock()
+	defer e.mutateMu.Unlock()
+
+	stdout, stderr, runErr := runSkillctl(runCtx, cmdPrefix, args)
+	if runErr != nil {
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(stdout)
+		}
+		if detail == "" {
+			detail = runErr.Error()
+		}
+		return nil, installSkillOutput{}, fmt.Errorf("install_skill failed: %s", detail)
+	}
+
+	rep, err := parseSkillctlAddJSON(stdout)
+	if err != nil {
+		return nil, installSkillOutput{}, err
+	}
+
+	out := installSkillOutput{
+		Status:      rep.Status,
+		DryRun:      input.DryRun,
+		OnConflict:  onConflict,
+		LibraryRoot: rep.LibraryRoot,
+		Installed:   rep.Installed,
+		Skipped:     rep.Skipped,
+	}
+
+	if !input.DryRun && len(rep.Installed) > 0 {
+		if err := e.reload(); err != nil {
+			return nil, installSkillOutput{}, fmt.Errorf("skill installed but index reload failed: %w", err)
+		}
+		out.Reloaded = true
+	}
+
+	e.mu.RLock()
+	if e.snapshot != nil {
+		out.TotalSkills = len(e.snapshot.Skills)
+	}
+	e.mu.RUnlock()
+
+	switch {
+	case input.DryRun:
+		out.Message = fmt.Sprintf("dry-run complete: %d would install, %d skipped (0 files modified)", len(rep.Installed), len(rep.Skipped))
+	case len(rep.Installed) > 0:
+		out.Message = fmt.Sprintf("installed %d skill(s) into %s and reloaded index (%d total)", len(rep.Installed), rep.LibraryRoot, out.TotalSkills)
+	case len(rep.Skipped) > 0:
+		out.Message = fmt.Sprintf("skipped %d conflicting skill(s) without overwriting existing files", len(rep.Skipped))
+	}
+
+	return nil, out, nil
 }
 
 func (e *Engine) isStale() (bool, error) {

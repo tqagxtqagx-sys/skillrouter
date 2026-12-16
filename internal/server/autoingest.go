@@ -23,6 +23,7 @@ const (
 
 // DefaultAutoIngestRelDirs lists native agent skill directories monitored when --auto-ingest is enabled.
 var DefaultAutoIngestRelDirs = []string{
+	".agents/skills",
 	".claude/skills",
 	".codex/skills",
 	".cursor/skills",

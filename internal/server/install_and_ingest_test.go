@@ -468,3 +468,71 @@ func TestAutoIngestSafeMigrationProtectionsConflictSymlinksAndConcurrency(t *tes
 	}
 	wg.Wait()
 }
+
+func TestDefaultAutoIngestDirsIncludesStandardAgentFolders(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home")
+	dirs := DefaultAutoIngestDirs(home)
+	wantRel := []string{
+		".agents/skills",
+		".claude/skills",
+		".codex/skills",
+		".cursor/skills",
+		".gemini/skills",
+		".gemini/antigravity/skills",
+	}
+	if len(dirs) != len(wantRel) {
+		t.Fatalf("expected %d default auto-ingest dirs, got %d (%v)", len(wantRel), len(dirs), dirs)
+	}
+	gotSet := make(map[string]struct{}, len(dirs))
+	for _, d := range dirs {
+		gotSet[d] = struct{}{}
+	}
+	for _, rel := range wantRel {
+		expected := filepath.Join(home, filepath.FromSlash(rel))
+		if _, ok := gotSet[expected]; !ok {
+			t.Fatalf("expected DefaultAutoIngestDirs to include %q, got %v", expected, dirs)
+		}
+	}
+}
+
+func TestAutoIngestIngestsFromDefaultAgentsSkillsDir(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+
+	lib := filepath.Join(tmp, "CentralLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", lib)
+
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	fakeHome := filepath.Join(tmp, "home")
+	agentsSkillsDir := filepath.Join(fakeHome, ".agents", "skills")
+	writeTestSkill(t, filepath.Join(agentsSkillsDir, "npx-installed-skill"), "npx-installed-skill", "Installed via .agents/skills", "# Agents Skills Body")
+
+	var logBuf bytes.Buffer
+	ingestor := engine.NewAutoIngestor(AutoIngestConfig{
+		Interval:  time.Second,
+		WatchDirs: DefaultAutoIngestDirs(fakeHome),
+		Logger:    log.New(&logBuf, "", 0),
+	})
+
+	res, err := ingestor.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("RunOnce failed: %v", err)
+	}
+	if !res.Reloaded || len(res.Copied) != 1 || res.Copied[0] != "npx-installed-skill" {
+		t.Fatalf("expected npx-installed-skill to be ingested from .agents/skills, got %+v\nlogs:\n%s", res, logBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(agentsSkillsDir, "npx-installed-skill")); !os.IsNotExist(err) {
+		t.Fatal("expected migrated skill to be pruned from .agents/skills after safety backup")
+	}
+	_, readOut, err := engine.readSkill(context.Background(), nil, readSkillInput{Name: "npx-installed-skill"})
+	if err != nil || !strings.Contains(readOut.Instructions, "Agents Skills Body") {
+		t.Fatalf("expected ingested .agents/skills skill to be readable immediately, got %+v err=%v", readOut, err)
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+}

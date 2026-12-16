@@ -1596,12 +1596,13 @@ def cmd_add(args: argparse.Namespace) -> int:
             if res.returncode != 0:
                 print(f"error: git clone failed:\n{res.stderr.strip()}", file=sys.stderr)
                 return 1
+            repo_dir = repo_dir.resolve()
             commit_sha, detected_branch = git_head_info(repo_dir)
             if not branch:
                 branch = detected_branch
             if subpath:
                 cand_sub = (repo_dir / subpath).resolve()
-                if not cand_sub.is_relative_to(repo_dir.resolve()) or not cand_sub.exists():
+                if not cand_sub.is_relative_to(repo_dir) or not cand_sub.exists():
                     print(f"error: invalid or missing subpath in repo: {subpath}", file=sys.stderr)
                     return 1
                 search_root = cand_sub
@@ -1771,7 +1772,7 @@ def cmd_add(args: argparse.Namespace) -> int:
 
             rel_subpath = subpath
             if repo_dir is not None:
-                rel_in_repo = sdir.relative_to(repo_dir).as_posix()
+                rel_in_repo = sdir.resolve().relative_to(repo_dir.resolve()).as_posix()
                 rel_subpath = None if rel_in_repo == "." else rel_in_repo
 
             overrides[effective_name] = {
@@ -1917,6 +1918,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                 if res.returncode != 0:
                     print(f"error: failed cloning {repo_url}:\n{res.stderr.strip()}", file=sys.stderr)
                     return 1
+                repo_dir = repo_dir.resolve()
                 latest_sha, detected_branch = git_head_info(repo_dir)
                 eff_branch = branch or detected_branch
 
@@ -1926,7 +1928,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                     subpath = meta.get("subpath")
                     if subpath:
                         src_dir = (repo_dir / subpath).resolve()
-                        if not src_dir.is_relative_to(repo_dir.resolve()):
+                        if not src_dir.is_relative_to(repo_dir):
                             print(f"error: unsafe subpath in lockfile for {name}: {subpath}", file=sys.stderr)
                             return 1
                     else:

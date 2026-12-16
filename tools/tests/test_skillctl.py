@@ -1391,6 +1391,76 @@ class SkillCtlUnitTests(unittest.TestCase):
                 else:
                     os.environ["SKILLCTL_STATE_DIR"] = old_state
 
+    def test_add_github_subpath_via_symlinked_tempdir(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "Lib"
+
+            # Create a local git repo with a skill inside a nested subpath.
+            upstream = base / "upstream-repo"
+            upstream.mkdir()
+            subprocess.run(["git", "-C", str(upstream), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(upstream), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(upstream), "config", "user.email", "tester@example.com"], check=True)
+            write_skill(upstream / "skills" / "nested-skill", "nested-skill", "Nested skill in repo", "# Nested\n")
+            subprocess.run(["git", "-C", str(upstream), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "init"], check=True, capture_output=True)
+            sha = subprocess.run(
+                ["git", "-C", str(upstream), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            # Simulate macOS /var -> /private/var symlinked tempdir so repo_dir starts unresolved.
+            real_tmp = base / "real_tmp"
+            real_tmp.mkdir()
+            sym_tmp = base / "sym_tmp"
+            sym_tmp.symlink_to(real_tmp)
+
+            class _SymlinkedTempDir:
+                def __init__(self, prefix: str = "") -> None:
+                    target = sym_tmp / f"{prefix}sim"
+                    target.mkdir(parents=True, exist_ok=True)
+                    self.name = str(target)
+
+                def cleanup(self) -> None:
+                    pass
+
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                self.assertEqual(skillctl.main(["init", "--library", str(lib)]), 0)
+                source_url = "https://github.com/example-org/skills-repo/tree/main/skills/nested-skill"
+                out_buf = io.StringIO()
+                with (
+                    mock.patch.object(
+                        skillctl,
+                        "parse_github_source",
+                        return_value=(str(upstream), "main", "skills/nested-skill", None),
+                    ),
+                    mock.patch.object(skillctl.tempfile, "TemporaryDirectory", _SymlinkedTempDir),
+                    redirect_stdout(out_buf),
+                ):
+                    rc = skillctl.main(["--root", str(lib), "add", source_url, "--json"])
+                self.assertEqual(rc, 0, msg=out_buf.getvalue())
+                rep = json.loads(out_buf.getvalue())
+                self.assertEqual(rep["status"], "ok")
+                self.assertEqual(rep["installed"][0]["name"], "nested-skill")
+
+                lock = json.loads((lib / "skills.lock.json").read_text(encoding="utf-8"))
+                self.assertEqual(lock["skills"]["nested-skill"]["subpath"], "skills/nested-skill")
+                self.assertEqual(lock["skills"]["nested-skill"]["commit_sha"], sha)
+                self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
+            finally:
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
 
 if __name__ == "__main__":
     unittest.main()

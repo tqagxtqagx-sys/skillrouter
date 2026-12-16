@@ -79,7 +79,7 @@ Each figure below is scoped to its specific operation rather than a blanket clai
   - **Identical duplicates** (same name & SHA-256): Packs into a verified `.tar.gz` archive **first**, then removes legacy duplicates (no blind deletion).
   - **Conflicts** (same name, different content): Never auto-deleted—reports clearly and supports `--on-conflict skip`, `--on-conflict keep-both`, or interactive `--on-conflict ask`.
 - **Direct MCP skill installation (`install_skill`):** Install validated skills straight from GitHub (`https://github.com/owner/repo` or `/tree/...`) or local folders into your primary central library via MCP, with `dry_run`, conflict safety (`skip` or `rename`), automatic metadata sync, and instant index reload—never executing scripts inside skills.
-- **Optional background auto-ingest (`--auto-ingest`):** Opt-in polling watcher (default `false`, `--auto-ingest-interval 30s`, pure Go stdlib with `CGO_ENABLED=0`) that safely migrates newly installed skills from native agent folders into your central library with verified `.tar.gz` backups while strictly protecting `.system`, `find-skills`, symlinks, and conflicts.
+- **Optional background auto-ingest (`--auto-ingest`):** Opt-in polling watcher (default `false`, `--auto-ingest-interval 30s`, pure Go stdlib with `CGO_ENABLED=0`) that safely migrates newly installed skills from native agent folders (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/skills`, `~/.gemini/antigravity/skills`) into your central library with verified `.tar.gz` backups while strictly protecting `.system`, `find-skills`, symlinks, and conflicts.
 - **Integrity & strict health checks (`skillctl doctor --strict`):** Validates YAML frontmatter, shadowed names, broken relative links, dangling symlinks, clutter (`__pycache__`, `.DS_Store`), >25 MB asset pins, and lockfile/inventory/routing sync.
 
 ---
@@ -236,7 +236,7 @@ If the endpoint becomes unavailable, SkillRouter degrades gracefully to local le
 ## Security Model & Testing
 
 - **Safe runtime & guarded installation:** `skillrouter` treats skills as data, never executes scripts inside skills, rejects path traversal and escaping symlinks during `install_skill` and `--auto-ingest`, re-verifies path containment on every read, and enforces file/response size caps.
-- **Opt-in auto-ingest:** `--auto-ingest` is disabled by default (`--auto-ingest=false`); when explicitly enabled (`--auto-ingest-interval`, default `30s`), it protects `.system`, `find-skills`, symlinks, and conflicts while archiving migrated copies before pruning.
+- **Opt-in auto-ingest:** `--auto-ingest` is disabled by default (`--auto-ingest=false`); when explicitly enabled (`--auto-ingest-interval`, default `30s`), it monitors `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/skills`, and `~/.gemini/antigravity/skills`, protecting `.system`, `find-skills`, symlinks, and conflicts while archiving migrated copies before pruning.
 - **Verified prebuilt releases & no blind deletion:** `install.sh` enforces SHA-256 verification against `checksums.txt` before installing; `skillctl` takes off-tree snapshots before mutations and writes verified `.tar.gz` archives before removing identical duplicates.
 
 Run the test suite (Go 1.25+ for engine development tests; Python 3.10+ for CLI tests):

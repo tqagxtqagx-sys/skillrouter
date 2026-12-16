@@ -80,6 +80,7 @@ Each figure below is scoped to its specific operation rather than a blanket clai
   - **Conflicts** (same name, different content): Never auto-deleted—reports clearly and supports `--on-conflict skip`, `--on-conflict keep-both`, or interactive `--on-conflict ask`.
 - **Direct MCP skill installation (`install_skill`):** Install validated skills straight from GitHub (`https://github.com/owner/repo` or `/tree/...`) or local folders into your primary central library via MCP, with `dry_run`, conflict safety (`skip` or `rename`), automatic metadata sync, and instant index reload—never executing scripts inside skills.
 - **Optional background auto-ingest (`--auto-ingest`):** Opt-in polling watcher (default `false`, `--auto-ingest-interval 30s`, pure Go stdlib with `CGO_ENABLED=0`) that safely migrates newly installed skills from native agent folders (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/skills`, `~/.gemini/antigravity/skills`) into your central library with verified `.tar.gz` backups while strictly protecting `.system`, `find-skills`, symlinks, and conflicts.
+- **Read-only update inspection (`skillctl check-updates`):** Quickly checks GitHub-tracked skills in `skills.lock.json` via `git ls-remote`, skips unchanged repositories, safely fetches commit history (`--no-checkout`, `--no-recurse-submodules`, `core.hooksPath=/dev/null`, `core.fsmonitor=false`) only for changed repos, filters strictly by each skill's `subpath` to avoid monorepo false positives, and reports commit summaries, changed files, bounded `SKILL.md` diffs, missing history commits, and local conflicts without modifying any file.
 - **Integrity & strict health checks (`skillctl doctor --strict`):** Validates YAML frontmatter, shadowed names, broken relative links, dangling symlinks, clutter (`__pycache__`, `.DS_Store`), >25 MB asset pins, and lockfile/inventory/routing sync.
 
 ---
@@ -207,12 +208,27 @@ python3 tools/skillctl.py --root /tmp/demo-skills doctor --strict
 | `skillctl migrate --apply` | Copy unique skills, archive (`.tar.gz`) & remove identical duplicates, protect conflicts (`--on-conflict skip\|keep-both\|ask`). |
 | `skillctl connect --client auto [--auto-ingest] --dry-run \| --apply` | Auto-detect installed agents (Claude Code, Codex, Cursor, Gemini CLI, Antigravity), back up configs, and wire `skillrouter` safely (optionally enabling `--auto-ingest`). |
 | `skillctl add <source>` | Install validated skill(s) from a local folder or GitHub repository (`owner/repo`, `owner/repo@skill`, URL). |
+| `skillctl check-updates [--json] [skills...]` | Read-only check for upstream updates to GitHub-tracked skills in `skills.lock.json` (fast `ls-remote` pre-check, subpath-scoped commits/files/bounded `SKILL.md` diff, local conflict detection). |
 | `skillctl update --all \| <name>` | Update GitHub-tracked skills recorded in `skills.lock.json` via atomic stage-and-swap. |
 | `skillctl remove <name>` | Remove a skill after taking an automatic off-tree backup snapshot. |
 | `skillctl doctor --strict` | Audit frontmatter, duplicates, relative links, symlinks, clutter, and metadata sync. |
 | `skillctl sync-all [--check]` | Atomically synchronize `skills.lock.json`, `INVENTORY.md`, and fenced `ROUTING.md`. |
 | `skillctl backups list \| restore` | List or restore pre-mutation snapshots stored in `$SKILLCTL_STATE_DIR/backups/`. |
 | `skillctl backup-config <path>` | Save a timestamped backup of an external MCP configuration file. |
+
+### Recommended Weekly Skill Update Workflow
+
+Keep GitHub-installed skills fresh safely without blind auto-updates:
+
+1. **Weekly read-only check:** Run `skillctl check-updates` (or `skillctl check-updates --json` for agents/scripts; pass specific skill names to narrow the check). This never edits any file in your library or executes scripts inside skills.
+2. **Review the change summary:** Inspect each updated skill's commit messages, changed files within its `subpath`, bounded `SKILL.md` diff snippet, and any warnings (such as missing pinned commit history after a force-push or local modifications/conflicts).
+3. **Approve before updating:** Ask the user which skills they want to upgrade, then apply only those chosen skills:
+
+```bash
+skillctl --root "$HOME/SkillLibrary" check-updates
+# After reviewing the summary and confirming with the user:
+skillctl --root "$HOME/SkillLibrary" update <chosen-skills>
+```
 
 ---
 

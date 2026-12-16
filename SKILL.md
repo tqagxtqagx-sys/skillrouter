@@ -16,6 +16,7 @@ Follow this exact sequence whenever a user asks you to install SkillRouter from 
 5. **Never auto-resolve conflicts silently.** If two skills share the same name with different content, display them clearly and ask the user whether to skip (`--on-conflict skip`) or preserve both as disambiguated copies (`--on-conflict keep-both`).
 6. **Preview and back up external agent configs before editing.** Prefer `skillctl connect --client auto --dry-run` first, wait for user approval, and then run `--apply` (which automatically calls `backup-config` before modifying any existing file). For any manual edit, run `skillctl backup-config <path>` first.
 7. **Use real expanded paths only.** Never leave placeholder strings like `/ABSOLUTE/PATH/TO/...` in any config file.
+8. **Review updates before applying.** Always run read-only `skillctl check-updates` first, present a concise summary of changes (commits, files, bounded `SKILL.md` diff, local conflicts, or missing history), and wait for the user to choose which skills to update before running `skillctl update <chosen-skills>`.
 
 ---
 
@@ -166,3 +167,25 @@ Report concisely:
 - Connected agents, config paths, and automatic timestamped backup paths
 - Exact `.tar.gz` archive path (if any duplicates/pruned skills were archived)
 - `skillctl doctor --strict` and live MCP `health()` status (`OK`)
+
+---
+
+## Ongoing Maintenance: Weekly Skill Update Check (Read-Only)
+
+Use this recommended weekly workflow to track upstream updates for GitHub-installed skills recorded in `skills.lock.json`:
+
+1. **Run the read-only update check** (modifies 0 files and executes no scripts inside skills; checks all GitHub-tracked skills by default or specific named skills):
+
+```bash
+"$HOME/.local/bin/skillctl" --root "$SKILL_LIBRARY_ROOT" check-updates [--json] [skills...]
+```
+
+2. **Present the summary to the user:** For every skill with changes inside its own `subpath`, summarize:
+   - Skill name, `old_sha` -> `latest_sha`, commit count and commit message subjects
+   - Changed files inside the skill's `subpath`
+   - Bounded `SKILL.md` diff snippet (and highlight any missing pinned commit in history or local conflict warnings)
+3. **Ask the user before updating:** Wait for the user to choose which skills to upgrade, then run:
+
+```bash
+"$HOME/.local/bin/skillctl" --root "$SKILL_LIBRARY_ROOT" update <chosen-skills>
+```

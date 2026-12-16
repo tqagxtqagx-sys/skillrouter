@@ -1461,6 +1461,434 @@ class SkillCtlUnitTests(unittest.TestCase):
                 else:
                     os.environ["SKILLCTL_STATE_DIR"] = old_state
 
+    def test_check_updates_unchanged_subpath_monorepo_json_and_readonly(self) -> None:
+        from unittest import mock
+
+        def _init_git_repo(repo_dir: Path) -> None:
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "-C", str(repo_dir), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "config", "user.email", "tester@example.com"], check=True)
+
+        def _commit_all(repo_dir: Path, message: str) -> str:
+            subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", message], check=True, capture_output=True)
+            return subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                # Repo 1: single skill at repo root (remains unchanged)
+                steady_repo = base / "steady-repo"
+                _init_git_repo(steady_repo)
+                write_skill(steady_repo, "steady-skill", "Steady root skill", "# Steady v1\n")
+                steady_sha1 = _commit_all(steady_repo, "initial steady skill")
+
+                # Repo 2: monorepo with two skills (only alpha-skill subpath will change)
+                mono_repo = base / "mono-repo"
+                _init_git_repo(mono_repo)
+                write_skill(mono_repo / "skills" / "alpha-skill", "alpha-skill", "Alpha v1", "# Alpha\nLine 1\n")
+                write_skill(mono_repo / "skills" / "beta-skill", "beta-skill", "Beta v1", "# Beta\nStable\n")
+                mono_sha1 = _commit_all(mono_repo, "initial monorepo skills")
+
+                # Populate SkillLibrary with the 3 GitHub skills + 1 local-only skill
+                lib = base / "SkillLibrary"
+                lib.mkdir()
+                write_skill(lib / "steady-skill", "steady-skill", "Steady root skill", "# Steady v1\n")
+                write_skill(lib / "alpha-skill", "alpha-skill", "Alpha v1", "# Alpha\nLine 1\n")
+                write_skill(lib / "beta-skill", "beta-skill", "Beta v1", "# Beta\nStable\n")
+                write_skill(lib / "local-only", "local-only", "Local skill", "# Local\n")
+                skillctl.sync_metadata_files(
+                    lib,
+                    overrides={
+                        "steady-skill": {
+                            "source_type": "github",
+                            "source": "example/steady-repo",
+                            "repo_url": str(steady_repo),
+                            "branch": "main",
+                            "subpath": None,
+                            "commit_sha": steady_sha1,
+                        },
+                        "alpha-skill": {
+                            "source_type": "github",
+                            "source": "example/mono-repo",
+                            "repo_url": str(mono_repo),
+                            "branch": "main",
+                            "subpath": "skills/alpha-skill",
+                            "commit_sha": mono_sha1,
+                        },
+                        "beta-skill": {
+                            "source_type": "github",
+                            "source": "example/mono-repo",
+                            "repo_url": str(mono_repo),
+                            "branch": "main",
+                            "subpath": "skills/beta-skill",
+                            "commit_sha": mono_sha1,
+                        },
+                    },
+                    take_backup=False,
+                )
+
+                def _snapshot_library() -> tuple[str, dict[str, bytes]]:
+                    files = {
+                        p.relative_to(lib).as_posix(): p.read_bytes()
+                        for p in sorted(lib.rglob("*"))
+                        if p.is_file()
+                    }
+                    return skillctl.compute_dir_sha256(lib), files
+
+                before_digest, before_files = _snapshot_library()
+
+                # 1. No updates anywhere -> ls-remote fast path skips cloning completely
+                buf1 = io.StringIO()
+                with (
+                    mock.patch.object(
+                        skillctl, "_clone_history_safely", wraps=skillctl._clone_history_safely
+                    ) as spy_clone,
+                    redirect_stdout(buf1),
+                ):
+                    rc1 = skillctl.main(["--root", str(lib), "check-updates", "--json"])
+                self.assertEqual(rc1, 0)
+                self.assertEqual(spy_clone.call_count, 0)
+                rep1 = json.loads(buf1.getvalue())
+                self.assertEqual(rep1["status"], "ok")
+                self.assertTrue(rep1["read_only"])
+                self.assertEqual(rep1["checked_skills"], 3)
+                self.assertEqual(rep1["checked_repos"], 2)
+                self.assertEqual(rep1["repos_unchanged"], 2)
+                self.assertEqual(rep1["repos_changed"], 0)
+                self.assertEqual(rep1["updates_available"], 0)
+                self.assertEqual(rep1["up_to_date_count"], 3)
+                self.assertEqual(rep1["updates"], [])
+
+                # 2. Commit 2 changes to alpha-skill subpath ONLY (beta-skill & steady-repo untouched)
+                write_skill(
+                    mono_repo / "skills" / "alpha-skill",
+                    "alpha-skill",
+                    "Alpha v2",
+                    "# Alpha\nLine 1\nAdded guidance line\n",
+                )
+                _commit_all(mono_repo, "update alpha SKILL.md guidance")
+                (mono_repo / "skills" / "alpha-skill" / "references").mkdir(parents=True, exist_ok=True)
+                (mono_repo / "skills" / "alpha-skill" / "references" / "guide.md").write_text(
+                    "# Guide\nDetails\n", encoding="utf-8"
+                )
+                mono_sha3 = _commit_all(mono_repo, "add alpha reference guide")
+
+                buf2 = io.StringIO()
+                with (
+                    mock.patch.object(
+                        skillctl, "_clone_history_safely", wraps=skillctl._clone_history_safely
+                    ) as spy_clone,
+                    redirect_stdout(buf2),
+                ):
+                    rc2 = skillctl.main(["--root", str(lib), "check-updates", "--json"])
+                self.assertEqual(rc2, 0)
+                # Only mono-repo was cloned; steady-repo was skipped via ls-remote
+                self.assertEqual(spy_clone.call_count, 1)
+                self.assertEqual(spy_clone.call_args[0][0], str(mono_repo))
+
+                rep2 = json.loads(buf2.getvalue())
+                self.assertEqual(rep2["status"], "ok")
+                self.assertEqual(rep2["checked_skills"], 3)
+                self.assertEqual(rep2["repos_unchanged"], 1)
+                self.assertEqual(rep2["repos_changed"], 1)
+                self.assertEqual(rep2["updates_available"], 1)
+                self.assertEqual(rep2["up_to_date_count"], 2)
+
+                # Only alpha-skill is flagged as an update
+                self.assertEqual([u["name"] for u in rep2["updates"]], ["alpha-skill"])
+                upd = rep2["updates"][0]
+                self.assertEqual(upd["old_sha"], mono_sha1)
+                self.assertEqual(upd["latest_sha"], mono_sha3)
+                self.assertEqual(upd["history_status"], "ok")
+                self.assertIsNone(upd["history_note"])
+                self.assertFalse(upd["local_conflict"])
+                self.assertEqual(upd["commit_count"], 2)
+                subjects = [c["subject"] for c in upd["commits"]]
+                self.assertEqual(subjects, ["add alpha reference guide", "update alpha SKILL.md guidance"])
+                changed_map = {f["path"]: f["status"] for f in upd["changed_files"]}
+                self.assertEqual(changed_map, {"SKILL.md": "M", "references/guide.md": "A"})
+                self.assertTrue(upd["skill_md_changed"])
+                self.assertGreaterEqual(upd["skill_md_diff_stats"]["added"], 2)
+                self.assertIn("+Added guidance line", upd["skill_md_diff_snippet"])
+
+                # beta-skill is NOT counted as an update despite monorepo moving to mono_sha3
+                up_by_name = {u["name"]: u for u in rep2["up_to_date"]}
+                self.assertEqual(set(up_by_name.keys()), {"beta-skill", "steady-skill"})
+                self.assertTrue(up_by_name["beta-skill"]["repo_changed_outside_subpath"])
+                self.assertFalse(up_by_name["steady-skill"]["repo_changed_outside_subpath"])
+
+                # 3. Specific skill targeting (human output + beta-skill JSON + non-github error)
+                txt_buf = io.StringIO()
+                with redirect_stdout(txt_buf):
+                    rc3 = skillctl.main(["--root", str(lib), "check-updates", "alpha-skill"])
+                self.assertEqual(rc3, 0)
+                rendered = txt_buf.getvalue()
+                self.assertIn("SkillLibrary Update Check (read-only)", rendered)
+                self.assertIn("alpha-skill", rendered)
+                self.assertIn(mono_sha1[:8], rendered)
+                self.assertIn(mono_sha3[:8], rendered)
+                self.assertIn("add alpha reference guide", rendered)
+                self.assertIn("references/guide.md", rendered)
+                self.assertIn("+Added guidance line", rendered)
+                self.assertIn("skillctl update alpha-skill", rendered)
+
+                beta_buf = io.StringIO()
+                with redirect_stdout(beta_buf):
+                    rc_beta = skillctl.main(["--root", str(lib), "check-updates", "beta-skill", "--json"])
+                self.assertEqual(rc_beta, 0)
+                beta_rep = json.loads(beta_buf.getvalue())
+                self.assertEqual(beta_rep["checked_skills"], 1)
+                self.assertEqual(beta_rep["updates_available"], 0)
+                self.assertEqual(beta_rep["up_to_date_count"], 1)
+                self.assertTrue(beta_rep["up_to_date"][0]["repo_changed_outside_subpath"])
+
+                # Non-github skill returns error
+                from contextlib import redirect_stderr
+
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc_err = skillctl.main(["--root", str(lib), "check-updates", "local-only"])
+                self.assertEqual(rc_err, 1)
+                self.assertIn("no GitHub repo_url recorded", err_buf.getvalue())
+
+                # 4. Library and state directory must be 100% untouched (strictly read-only)
+                after_digest, after_files = _snapshot_library()
+                self.assertEqual(after_digest, before_digest)
+                self.assertEqual(after_files, before_files)
+                self.assertFalse(state_dir.exists())
+            finally:
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
+    def test_check_updates_missing_old_commit_local_conflict_and_bounded_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                repo = base / "upstream-repo"
+                repo.mkdir()
+                subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "config", "user.name", "tester"], check=True)
+                subprocess.run(["git", "-C", str(repo), "config", "user.email", "tester@example.com"], check=True)
+
+                write_skill(repo / "skills" / "forced-skill", "forced-skill", "Forced v1", "# Forced v1\n")
+                write_skill(repo / "skills" / "conflict-skill", "conflict-skill", "Conflict v1", "# Conflict v1\n")
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "v1"], check=True, capture_output=True)
+                sha1 = subprocess.run(
+                    ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+                # Commit v2 with large SKILL.md diff for conflict-skill + update to forced-skill
+                write_skill(repo / "skills" / "forced-skill", "forced-skill", "Forced v2", "# Forced v2\nRewritten\n")
+                long_body = "# Conflict v2\n" + "".join(f"Rule line {i}\n" for i in range(1, 90))
+                write_skill(repo / "skills" / "conflict-skill", "conflict-skill", "Conflict v2", long_body)
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "v2 large update"], check=True, capture_output=True)
+                sha2 = subprocess.run(
+                    ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+                lib = base / "SkillLibrary"
+                lib.mkdir()
+                write_skill(lib / "forced-skill", "forced-skill", "Forced v1", "# Forced v1\n")
+                write_skill(lib / "conflict-skill", "conflict-skill", "Conflict v1", "# Conflict v1\n")
+                fake_missing_sha = "deadbeef" * 5
+                skillctl.sync_metadata_files(
+                    lib,
+                    overrides={
+                        "forced-skill": {
+                            "source_type": "github",
+                            "source": "example/upstream-repo",
+                            "repo_url": str(repo),
+                            "branch": "main",
+                            "subpath": "skills/forced-skill",
+                            "commit_sha": fake_missing_sha,
+                        },
+                        "conflict-skill": {
+                            "source_type": "github",
+                            "source": "example/upstream-repo",
+                            "repo_url": str(repo),
+                            "branch": "main",
+                            "subpath": "skills/conflict-skill",
+                            "commit_sha": sha1,
+                        },
+                    },
+                    take_backup=False,
+                )
+
+                # Introduce an unsynced local modification to conflict-skill
+                (lib / "conflict-skill" / "SKILL.md").write_text(
+                    "---\nname: conflict-skill\ndescription: Conflict v1\n---\n\n# Local custom tweak\n",
+                    encoding="utf-8",
+                )
+                lock_before = (lib / "skills.lock.json").read_bytes()
+                local_before = (lib / "conflict-skill" / "SKILL.md").read_bytes()
+
+                json_buf = io.StringIO()
+                with redirect_stdout(json_buf):
+                    rc = skillctl.main(["--root", str(lib), "check-updates", "--json"])
+                self.assertEqual(rc, 0)
+                rep = json.loads(json_buf.getvalue())
+                self.assertEqual(rep["updates_available"], 2)
+                self.assertEqual(rep["local_conflicts_count"], 1)
+                by_name = {u["name"]: u for u in rep["updates"]}
+
+                # forced-skill: old commit missing from upstream history
+                forced = by_name["forced-skill"]
+                self.assertEqual(forced["old_sha"], fake_missing_sha)
+                self.assertEqual(forced["latest_sha"], sha2)
+                self.assertEqual(forced["history_status"], "old_commit_missing")
+                self.assertIn("not found in upstream history", forced["history_note"])
+                self.assertIsNone(forced["commit_count"])
+                self.assertGreaterEqual(len(forced["commits"]), 1)
+                self.assertTrue(forced["skill_md_changed"])
+                self.assertIn("+Rewritten", forced["skill_md_diff_snippet"])
+
+                # conflict-skill: local conflict detected + bounded diff snippet
+                conflict = by_name["conflict-skill"]
+                self.assertEqual(conflict["history_status"], "ok")
+                self.assertTrue(conflict["local_conflict"])
+                self.assertIn("content_sha256", conflict["local_conflict_reason"])
+                self.assertTrue(conflict["skill_md_diff_truncated"])
+                self.assertGreaterEqual(conflict["skill_md_diff_stats"]["added"], 80)
+                self.assertIn("... (diff truncated)", conflict["skill_md_diff_snippet"])
+                self.assertLessEqual(
+                    len(conflict["skill_md_diff_snippet"].splitlines()),
+                    skillctl.CHECK_UPDATES_MAX_DIFF_LINES + 1,
+                )
+
+                # Human output surfaces both history note and local conflict clearly
+                human_buf = io.StringIO()
+                with redirect_stdout(human_buf):
+                    rc_h = skillctl.main(["--root", str(lib), "check-updates"])
+                self.assertEqual(rc_h, 0)
+                human_txt = human_buf.getvalue()
+                self.assertIn("History note:", human_txt)
+                self.assertIn("Local conflict:", human_txt)
+
+                # Confirm strictly read-only
+                self.assertEqual((lib / "skills.lock.json").read_bytes(), lock_before)
+                self.assertEqual((lib / "conflict-skill" / "SKILL.md").read_bytes(), local_before)
+                self.assertFalse(state_dir.exists())
+            finally:
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
+    def test_check_updates_safe_git_flags_symref_and_empty_lock(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                # 1. Library with zero GitHub-tracked skills succeeds cleanly
+                empty_lib = base / "EmptyLib"
+                empty_lib.mkdir()
+                write_skill(empty_lib / "local-skill", "local-skill", "Local only")
+                skillctl.sync_metadata_files(empty_lib, take_backup=False)
+                out_empty = io.StringIO()
+                with redirect_stdout(out_empty):
+                    rc_empty = skillctl.main(["--root", str(empty_lib), "check-updates", "--json"])
+                self.assertEqual(rc_empty, 0)
+                rep_empty = json.loads(out_empty.getvalue())
+                self.assertEqual(rep_empty["checked_skills"], 0)
+                self.assertEqual(rep_empty["updates_available"], 0)
+                self.assertTrue(rep_empty["read_only"])
+
+                # 2. branch=None resolves via ls-remote --symref HEAD and uses safe git flags on clone
+                repo = base / "symref-repo"
+                repo.mkdir()
+                subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "config", "user.name", "tester"], check=True)
+                subprocess.run(["git", "-C", str(repo), "config", "user.email", "tester@example.com"], check=True)
+                write_skill(repo, "root-skill", "Root v1", "# V1\n")
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "v1"], check=True, capture_output=True)
+                sha1 = subprocess.run(
+                    ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+                ).stdout.strip()
+
+                write_skill(repo, "root-skill", "Root v2", "# V2\nUpdated\n")
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "v2"], check=True, capture_output=True)
+
+                lib = base / "SymLib"
+                lib.mkdir()
+                write_skill(lib / "root-skill", "root-skill", "Root v1", "# V1\n")
+                skillctl.sync_metadata_files(
+                    lib,
+                    overrides={
+                        "root-skill": {
+                            "source_type": "github",
+                            "source": "example/symref-repo",
+                            "repo_url": str(repo),
+                            "branch": None,
+                            "subpath": None,
+                            "commit_sha": sha1,
+                        }
+                    },
+                    take_backup=False,
+                )
+
+                captured_cmds: list[list[str]] = []
+                real_run = subprocess.run
+
+                def _spy_run(cmd, *args, **kwargs):
+                    if isinstance(cmd, list) and cmd and cmd[0] == "git":
+                        captured_cmds.append(list(cmd))
+                    return real_run(cmd, *args, **kwargs)
+
+                out_sym = io.StringIO()
+                with (
+                    mock.patch.object(skillctl.subprocess, "run", side_effect=_spy_run),
+                    redirect_stdout(out_sym),
+                ):
+                    rc_sym = skillctl.main(["--root", str(lib), "check-updates", "--json"])
+                self.assertEqual(rc_sym, 0)
+                rep_sym = json.loads(out_sym.getvalue())
+                self.assertEqual(rep_sym["updates_available"], 1)
+                self.assertEqual(rep_sym["updates"][0]["branch"], "main")
+
+                # Verify every git call enforces core.hooksPath=/dev/null & core.fsmonitor=false
+                self.assertGreaterEqual(len(captured_cmds), 2)
+                for cmd in captured_cmds:
+                    self.assertIn("core.hooksPath=/dev/null", cmd)
+                    self.assertIn("core.fsmonitor=false", cmd)
+                clone_cmds = [c for c in captured_cmds if "clone" in c]
+                self.assertEqual(len(clone_cmds), 1)
+                self.assertIn("--no-recurse-submodules", clone_cmds[0])
+                self.assertIn("--no-checkout", clone_cmds[0])
+            finally:
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,24 +1,33 @@
 # SkillRouter
 
 [![CI](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml)
-[![Release](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/release.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases)
+[![Release: v0.6.0](https://img.shields.io/badge/Release-v0.6.0-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.6.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20tested%20%C2%B7%20Linux%20CI%20%C2%B7%20Windows%20prebuilt-informational.svg)](docs/GUIDE.md#platform-support)
 
 **Keep large Agent Skill libraries out of recurring prompt context. Retrieve only the skill and lines a task actually needs.**
 
-SkillRouter pairs a **prebuilt sub-millisecond Go MCP server (`skillrouter`)** with a **zero-dependency Python stdlib CLI (`skillctl`)** for safe migration, lockfile tracking, and strict health checks across **Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, Copilot, and Pi**.
+SkillRouter pairs a **prebuilt sub-millisecond Go MCP server (`skillrouter`)** with a **zero-dependency Python 3.10+ stdlib CLI (`skillctl`)** for safe migration, update inspection, lockfile tracking, and strict health checks across standalone coding agents: **Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, Copilot, and Pi**.
+
+> **Platform status (transparent):** Fully tested end-to-end on **macOS** (`arm64`, `amd64`). Prebuilt static binaries are published for **Linux** (`amd64`, `arm64`, test suite verified in GitHub Actions CI) and **Windows** (`amd64`, cross-compiled in CI). Feedback and real-world reports from Linux and Windows users are very welcome — see [Platform Support](docs/GUIDE.md#platform-support).
+
+> **Looking for the full manual?** Read the **[Complete SkillRouter & `skillctl` Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** for every MCP tool, every CLI command, weekly update workflows, `--auto-ingest` safety rules, hybrid semantic search, benchmarks, and troubleshooting.
 
 ---
 
-## Quick Start: Let Your AI Install It (30 Seconds)
+## Quick Start (30 Seconds)
 
-**No Go compiler required.** Copy and paste this single prompt into **Claude Code, Codex, Cursor, Gemini CLI, Antigravity**, or any coding agent:
+### Option A — Let Your AI Set It Up
+
+**No Go compiler required.** Paste this prompt into **Claude Code, Codex, Cursor, Gemini CLI, Antigravity**, or any coding agent (follows [`SKILL.md`](SKILL.md)):
 
 ```text
 Clone https://github.com/tqagxtqagx-sys/skillrouter.git, read SKILL.md in its root, and set up SkillRouter for me: first check if I already have a central skill library before creating ~/SkillLibrary, install the prebuilt SHA-256-verified binary and skillctl via ./install.sh (no Go required), preview `skillctl migrate --dry-run` before `--apply`, preview `skillctl connect --client auto --dry-run` before `--apply`, and verify with `skillctl doctor --strict`.
 ```
 
-Prefer terminal commands? Run it yourself (requires only **Python 3.10+** for `skillctl`):
+### Option B — Terminal Commands
+
+Requires only **Python 3.10+** for `skillctl` (static Go binary downloaded & SHA-256 verified automatically):
 
 ```bash
 git clone https://github.com/tqagxtqagx-sys/skillrouter.git && cd skillrouter
@@ -26,13 +35,16 @@ git clone https://github.com/tqagxtqagx-sys/skillrouter.git && cd skillrouter
 skillctl init --library "$HOME/SkillLibrary"
 skillctl migrate --dry-run                        # Preview safe migration, then re-run with --apply
 skillctl connect --client auto --dry-run          # Preview detected agents, then re-run with --apply
+skillctl doctor --strict                          # Verify library integrity & metadata sync
 ```
+
+*(Prefer building from source with Go 1.25+? Run `./install.sh --from-source`.)*
 
 ---
 
-## Quick Overview: The Token Problem
+## How Progressive Disclosure Saves Tokens
 
-Native harness skill directories advertise every installed skill's metadata on every turn, and naive skill loaders often dump full descriptions, directory listings, and entire reference files into context. As a library grows to hundreds of skills, discovery and resource reads consume large amounts of prompt budget before real work begins.
+Native agent skill directories advertise every installed skill on every turn and often load entire descriptions or reference files upfront. SkillRouter keeps your library outside native discovery and loads only what the current task requires in three bounded steps:
 
 ```text
 Without SkillRouter (Native Discovery)        With SkillRouter (Progressive Disclosure)
@@ -44,7 +56,7 @@ Without SkillRouter (Native Discovery)        With SkillRouter (Progressive Disc
 └─────────────────┬──────────────────┘                            │
                   ▼                                    1. search_skills(query)
         Growing prompt overhead                        → 3–5 compact 1-line summaries (≤160 chars)
-                                                       → 0 results on off-topic/vague queries
+                                                       → 0 results on vague/off-topic queries
                                                                   │
                                                        2. read_skill(name)
                                                        → selected SKILL.md + compact dir counts
@@ -53,68 +65,47 @@ Without SkillRouter (Native Discovery)        With SkillRouter (Progressive Disc
                                                        → bounded slices (default 200, cap 400 lines)
 ```
 
-### Scoped Performance & Token Savings
-
-Each figure below is scoped to its specific operation rather than a blanket claim:
+### Scoped Token Savings & Performance
 
 | Operation / Metric | Scope & Mechanism | Measured Result |
 | --- | --- | --- |
-| **`search_skills` payload** | Compact 1-line summaries (≤160 chars, top 5) vs verbose multi-paragraph skill descriptions | **65–80% fewer tokens** per search response |
-| **`read_skill` payload** | Returns `SKILL.md` body + compact `resource_count`/`resource_dirs` (omits full subfile & `assets/` lists by default) | **58–75% fewer tokens** on resource-heavy skills |
-| **`read_resource` payload** | Bounded line-range reads (default 200 lines, hard cap 400 lines / 32 KiB) vs dumping full large reference files | **Up to 95.9% fewer tokens** on large files |
+| **`search_skills` payload** | Compact 1-line summaries (≤160 chars, top 5) vs verbose multi-paragraph descriptions | **65–80% fewer tokens** per search response |
+| **`read_skill` payload** | `SKILL.md` body + compact `resource_count`/`resource_dirs` (omits subfile & `assets/` lists by default) | **58–75% fewer tokens** on resource-heavy skills |
+| **`read_resource` payload** | Bounded line-range reads (default 200 lines, cap 400 lines / 32 KiB) vs dumping full files | **Up to 95.9% fewer tokens** on large files |
 | **Lexical search latency** | Local in-memory BM25F + Unicode/Arabic retrieval, zero external API calls | **< 1 ms** across **330+ skills** |
-| **Native discovery footprint** | Skills kept in `~/SkillLibrary` outside native harness folders | **Constant footprint** (0 native skills via MCP, or 1 small `find-skills` bootstrap skill) |
-| **Catalogue drift detection** | Automatic stat-signature check with 2s TTL + singleflight reload | **Automatic** (no MCP restart needed after edits) |
+| **Native discovery footprint** | Skills stored in `~/SkillLibrary` outside native agent directories | **Constant footprint** (0 native skills via MCP, or 1 tiny `find-skills` bootstrap skill) |
+| **Live catalogue reload** | Automatic stat-signature check (2s TTL + singleflight reload) | **Automatic** (no MCP restart needed after skill edits) |
 
 ---
 
 ## Key Features
 
-- **Prebuilt static binaries (`CGO_ENABLED=0`):** Ready-to-run releases for macOS (`arm64`, `amd64`), Linux (`amd64`, `arm64`), and Windows (`amd64`) with SHA-256 checksum verification via [`install.sh`](install.sh).
-- **Zero-API local search by default:** BM25F scoring with Unicode & Arabic normalization/phrase mapping, calibrated confidence, abstention gate on vague/off-topic queries, and multi-skill diversity reranking.
-- **Optional hybrid semantic retrieval:** Plug in any OpenAI-compatible embeddings endpoint (`Ollama`, `vLLM`, hosted APIs) via environment variables—no provider SDK lock-in and automatic lexical fallback.
-- **Safe smart migration (`skillctl migrate`):**
-  - Always excludes `.system`, `_system`, `builtin`, `builtins`, and dot-directories.
-  - **Unique skills:** Copies cleanly to your central library and updates metadata.
-  - **Identical duplicates** (same name & SHA-256): Packs into a verified `.tar.gz` archive **first**, then removes legacy duplicates (no blind deletion).
-  - **Conflicts** (same name, different content): Never auto-deleted—reports clearly and supports `--on-conflict skip`, `--on-conflict keep-both`, or interactive `--on-conflict ask`.
-- **Direct MCP skill installation (`install_skill`):** Install validated skills straight from GitHub (`https://github.com/owner/repo` or `/tree/...`) or local folders into your primary central library via MCP, with `dry_run`, conflict safety (`skip` or `rename`), automatic metadata sync, and instant index reload—never executing scripts inside skills.
-- **Optional background auto-ingest (`--auto-ingest`):** Opt-in polling watcher (default `false`, `--auto-ingest-interval 30s`, pure Go stdlib with `CGO_ENABLED=0`) that safely migrates newly installed skills from native agent folders (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/skills`, `~/.gemini/antigravity/skills`) into your central library with verified `.tar.gz` backups while strictly protecting `.system`, `find-skills`, symlinks, and conflicts.
-- **Read-only update inspection (`skillctl check-updates`):** Quickly checks GitHub-tracked skills in `skills.lock.json` via `git ls-remote`, skips unchanged repositories, safely fetches commit history (`--no-checkout`, `--no-recurse-submodules`, `core.hooksPath=/dev/null`, `core.fsmonitor=false`) only for changed repos, filters strictly by each skill's `subpath` to avoid monorepo false positives, and reports commit summaries, changed files, bounded `SKILL.md` diffs, missing history commits, and local conflicts without modifying any file.
-- **Integrity & strict health checks (`skillctl doctor --strict`):** Validates YAML frontmatter, shadowed names, broken relative links, dangling symlinks, clutter (`__pycache__`, `.DS_Store`), >25 MB asset pins, and lockfile/inventory/routing sync.
+- **Zero-Go verified install:** Static `CGO_ENABLED=0` binaries with mandatory SHA-256 checksum verification via [`install.sh`](install.sh).
+- **Sub-millisecond local retrieval:** BM25F scoring with Unicode/Arabic normalization, calibrated abstention on vague queries, multi-skill diversity reranking, and optional OpenAI-compatible [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search).
+- **Safe smart migration (`skillctl migrate`):** Always protects `.system` / built-in dirs, archives identical duplicates to verified `.tar.gz` before removing legacy copies, and never auto-deletes conflicts (`skip`, `keep-both`, or `ask`).
+- **Direct MCP installs & opt-in auto-ingest:** Install validated skills from GitHub or local folders via `install_skill` with instant reload, or enable the opt-in [`--auto-ingest` watcher](docs/GUIDE.md#optional-auto-ingest-watcher) with `.tar.gz` backups and strict symlink/bootstrap protection.
+- **Safe read-only update checks (`skillctl check-updates`):** Fast `git ls-remote` pre-check, subpath-scoped commit/file/`SKILL.md` diffs, local conflict detection, and human-approved atomic updates via `skillctl update`.
+- **Strict auditing & off-tree backups:** `skillctl doctor --strict` catches frontmatter errors, shadowed names, broken relative links, dangling symlinks, clutter, >25 MB assets, and metadata drift; pre-mutation snapshots are saved automatically under `~/.local/state/skillctl/`.
 
 ---
 
-## Setup & Connect Your AI Agents
+## Connect Your Agents (3 Ways)
 
-Install `skillrouter` + `skillctl`, initialize your library, and migrate scattered native skills safely:
+### 1. Automatic Connect (Recommended)
 
-```bash
-./install.sh                                                 # Installs ~/.local/bin/skillrouter (SHA-256 verified) + ~/.local/bin/skillctl
-skillctl init --library "$HOME/SkillLibrary"
-skillctl --root "$HOME/SkillLibrary" migrate --dry-run
-skillctl --root "$HOME/SkillLibrary" migrate --apply --on-conflict skip
-skillctl --root "$HOME/SkillLibrary" doctor --strict
-```
-
-*(Need to build from source instead? Pass `./install.sh --from-source` or run `CGO_ENABLED=0 go build -o "$HOME/.local/bin/skillrouter" ./cmd/skillrouter` with Go 1.25+.)*
-
-### Connect to MCP Clients (3 Easy Options)
-
-#### 1. Automatic Connect (Recommended)
-
-Detect only the AI agents actually installed on your machine (**Claude Code, Codex, Cursor, Gemini CLI, and Antigravity**), take automatic timestamped backups via `backup-config`, and write real expanded paths without disturbing existing settings:
+Auto-detects installed clients among **Claude Code, Codex, Cursor, Gemini CLI, and Antigravity**, backs up existing configs automatically, and writes real expanded paths:
 
 ```bash
-skillctl connect --client auto --dry-run   # Preview detected clients (0 files modified)
+skillctl connect --client auto --dry-run   # Preview detected agents (0 files modified)
 skillctl connect --client auto --apply     # Back up configs and connect detected agents
-# Optional: pass --auto-ingest to enable background auto-ingest from native agent skill dirs
+
+# Optional: add --auto-ingest to sweep newly installed native skills safely into ~/SkillLibrary
 skillctl connect --client auto --auto-ingest --dry-run
 ```
 
-*(You can also target one client with `--client claude|codex|cursor|gemini|antigravity`, pass custom `--root` / `--binary` paths, or re-run without `--auto-ingest` to turn it back off.)*
+*(Target a single client with `--client claude|codex|cursor|gemini|antigravity`, or see [docs/GUIDE.md](docs/GUIDE.md#skillctl-cli-reference) for OpenCode, Copilot, and Pi.)*
 
-#### 2. One-Line CLI Commands (Claude Code & Codex)
+### 2. One-Line CLI Commands (Claude Code & Codex)
 
 ```bash
 # Claude Code
@@ -124,12 +115,12 @@ claude mcp add --scope user skillrouter -- "$HOME/.local/bin/skillrouter" --skil
 codex mcp add skillrouter -- "$HOME/.local/bin/skillrouter" --skills-dir "$HOME/SkillLibrary"
 ```
 
-#### 3. Manual Configuration (JSON / TOML)
+### 3. Manual Configuration (JSON / TOML)
 
 <details>
-<summary>Show manual JSON &amp; TOML config snippets (Claude Code, Cursor, Gemini CLI, Antigravity, Codex)</summary>
+<summary>Show JSON &amp; TOML config snippets (Claude Code, Cursor, Gemini CLI, Antigravity, Codex)</summary>
 
-Back up your existing config first with `skillctl backup-config <path>`, and replace paths with your real expanded `$HOME` paths:
+Back up your config first with `skillctl backup-config <path>`, and replace `/path/to/home` with your real expanded `$HOME` path:
 
 - **Claude Code:** `~/.claude.json`
 - **Cursor:** `~/.cursor/mcp.json`
@@ -137,23 +128,20 @@ Back up your existing config first with `skillctl backup-config <path>`, and rep
 - **Antigravity:** `~/.gemini/antigravity/mcp_config.json`
 - **Codex:** `~/.codex/config.toml`
 
-**JSON MCP config (Claude Code, Cursor, Gemini CLI, Antigravity):**
+**JSON (`mcpServers`):**
 
 ```json
 {
   "mcpServers": {
     "skillrouter": {
       "command": "/path/to/home/.local/bin/skillrouter",
-      "args": [
-        "--skills-dir",
-        "/path/to/home/SkillLibrary"
-      ]
+      "args": ["--skills-dir", "/path/to/home/SkillLibrary"]
     }
   }
 }
 ```
 
-**TOML MCP config (Codex `~/.codex/config.toml`):**
+**TOML (Codex `~/.codex/config.toml`):**
 
 ```toml
 [mcp_servers.skillrouter]
@@ -161,117 +149,87 @@ command = "/path/to/home/.local/bin/skillrouter"
 args = ["--skills-dir", "/path/to/home/SkillLibrary"]
 ```
 
-You can also pass multiple roots (`--skills-dir ~/skills/team --skills-dir ~/SkillLibrary`) or set `SKILLROUTER_SKILLS_DIRS` using your OS path separator (`:` on macOS/Linux, `;` on Windows).
+Multiple skill roots are supported via repeated `--skills-dir` flags or `SKILLROUTER_SKILLS_DIRS`.
 
 </details>
 
 ---
 
-## Try It Right Away with `examples/`
+## Example Terminal Output
 
-The repository includes two lightweight sample skills in [`examples/`](examples/) (`api-design` and `code-review`):
+### Previewing Auto-Connect (`skillctl connect --client auto --dry-run`)
+
+```text
+$ skillctl connect --client auto --dry-run
+SkillRouter Connect [DRY-RUN]
+  Client selector:   auto
+  Server name:       skillrouter
+  Auto-ingest:       disabled (default)
+  SkillRouter bin:   /home/user/.local/bin/skillrouter
+  SkillLibrary root: /home/user/SkillLibrary
+  Target clients (3):
+    - Claude Code (claude): would add -> /home/user/.claude.json
+    - Codex (codex): would add -> /home/user/.codex/config.toml
+    - Cursor (cursor): would add -> /home/user/.cursor/mcp.json
+  Not detected (skipped): gemini, antigravity
+  Dry-run complete: 0 files modified. Re-run with --apply to execute.
+```
+
+### Read-Only Update Inspection (`skillctl check-updates`)
+
+Using sample skills from [`examples/`](examples/) (`api-design` and `code-review`):
+
+```text
+$ skillctl check-updates
+SkillLibrary Update Check (read-only)
+  Root:            /home/user/SkillLibrary
+  Checked:         2 GitHub skill(s) across 1 repo(s) (0 unchanged via ls-remote, 1 inspected)
+  Updates found:   1
+  Up-to-date:      1 (1 unchanged in subpath despite repo commits)
+  Local conflicts: 0
+  Errors:          0
+
+Updates Available (1):
+  - api-design (a1b2c3d4 -> e5f60718) [example-org/agent-skills @ main, subpath: examples/api-design]
+    Commits (1):
+      - e5f60718 (2026-04-10): docs(api-design): add rate-limit Retry-After guidance
+    Changed files (2):
+      - M SKILL.md
+      - M references/checklist.md
+    SKILL.md diff (+1 / -0):
+      @@ -20,3 +20,4 @@
+       3. **Idempotent writes:** Require `Idempotency-Key` headers on non-idempotent `POST` endpoints that mutate state or trigger billing.
+       4. **Consistent error envelopes:** Return machine-readable error codes (`code`, `message`, `details`, `request_id`) with accurate `4xx`/`5xx` status codes.
+       5. **Backward-compatible evolution:** Prefer additive fields; version breaking contract changes explicitly.
+      +6. **Explicit rate limits:** Return `429` with standard `Retry-After` headers on throttled endpoints.
+
+  Next step (read-only check; 0 files modified — review above before updating):
+    skillctl update api-design
+```
+
+---
+
+## Try It Locally with `examples/`
+
+Test immediately against the two bundled sample skills ([`examples/api-design`](examples/api-design/SKILL.md) and [`examples/code-review`](examples/code-review/SKILL.md)):
 
 ```bash
 ./install.sh
 "$HOME/.local/bin/skillrouter" --skills-dir ./examples
 ```
 
-Or install them into a demo library:
-
-```bash
-python3 tools/skillctl.py init --library /tmp/demo-skills
-python3 tools/skillctl.py --root /tmp/demo-skills add ./examples --all
-python3 tools/skillctl.py --root /tmp/demo-skills doctor --strict
-```
-
 ---
 
-## Reference
+## Documentation
 
-### MCP Tools
-
-| Tool | Purpose |
+| Guide | What's Inside |
 | --- | --- |
-| `search_skills(query, limit?)` | Search the catalogue and return up to 5–10 compact 1-line candidates (abstains on off-topic/vague queries). |
-| `read_skill(name, include_resources?, resource_prefix?, resource_limit?)` | Load one selected `SKILL.md` body plus compact `resource_count` and `resource_dirs`. |
-| `read_resource(name, path, start_line?, end_line?, max_lines?, limit?, offset?)` | Read a bounded line slice (default 200 lines, cap 400 / 32 KiB) or paginate a resource directory (`path="."` or `"references/"`). |
-| `install_skill(source, name?, dry_run?, on_conflict?)` | Install a validated skill from GitHub or a local folder into the primary central SkillLibrary (`on_conflict`: `skip` default or `rename`), sync metadata, and reload immediately. |
-| `health()` | Report skill count, search mode, shadowed collisions, invalid skills, and disk drift status. |
-| `reindex()` | Force a rescan and rebuild of the in-memory index. |
-
-### `skillctl` Commands
-
-| Command | Purpose |
-| --- | --- |
-| `skillctl init --library <path>` | Create clean `INVENTORY.md`, `ROUTING.md`, `skills.lock.json`, and `.gitignore`. |
-| `skillctl migrate --dry-run` | Preview native folder migration (unique, identical duplicates, conflicts, `.system` skipped). |
-| `skillctl migrate --apply` | Copy unique skills, archive (`.tar.gz`) & remove identical duplicates, protect conflicts (`--on-conflict skip\|keep-both\|ask`). |
-| `skillctl connect --client auto [--auto-ingest] --dry-run \| --apply` | Auto-detect installed agents (Claude Code, Codex, Cursor, Gemini CLI, Antigravity), back up configs, and wire `skillrouter` safely (optionally enabling `--auto-ingest`). |
-| `skillctl add <source>` | Install validated skill(s) from a local folder or GitHub repository (`owner/repo`, `owner/repo@skill`, URL). |
-| `skillctl check-updates [--json] [skills...]` | Read-only check for upstream updates to GitHub-tracked skills in `skills.lock.json` (fast `ls-remote` pre-check, subpath-scoped commits/files/bounded `SKILL.md` diff, local conflict detection). |
-| `skillctl update --all \| <name>` | Update GitHub-tracked skills recorded in `skills.lock.json` via atomic stage-and-swap. |
-| `skillctl remove <name>` | Remove a skill after taking an automatic off-tree backup snapshot. |
-| `skillctl doctor --strict` | Audit frontmatter, duplicates, relative links, symlinks, clutter, and metadata sync. |
-| `skillctl sync-all [--check]` | Atomically synchronize `skills.lock.json`, `INVENTORY.md`, and fenced `ROUTING.md`. |
-| `skillctl backups list \| restore` | List or restore pre-mutation snapshots stored in `$SKILLCTL_STATE_DIR/backups/`. |
-| `skillctl backup-config <path>` | Save a timestamped backup of an external MCP configuration file. |
-
-### Recommended Weekly Skill Update Workflow
-
-Keep GitHub-installed skills fresh safely without blind auto-updates:
-
-1. **Weekly read-only check:** Run `skillctl check-updates` (or `skillctl check-updates --json` for agents/scripts; pass specific skill names to narrow the check). This never edits any file in your library or executes scripts inside skills.
-2. **Review the change summary:** Inspect each updated skill's commit messages, changed files within its `subpath`, bounded `SKILL.md` diff snippet, and any warnings (such as missing pinned commit history after a force-push or local modifications/conflicts).
-3. **Approve before updating:** Ask the user which skills they want to upgrade, then apply only those chosen skills:
-
-```bash
-skillctl --root "$HOME/SkillLibrary" check-updates
-# After reviewing the summary and confirming with the user:
-skillctl --root "$HOME/SkillLibrary" update <chosen-skills>
-```
-
----
-
-## Optional Hybrid Semantic Retrieval
-
-Point SkillRouter at any OpenAI-compatible embeddings endpoint:
-
-```bash
-export SKILLROUTER_EMBEDDING_URL=http://localhost:11434/v1/embeddings
-export SKILLROUTER_EMBEDDING_MODEL=nomic-embed-text
-# Optional:
-export SKILLROUTER_EMBEDDING_API_KEY=...
-
-skillrouter --skills-dir "$HOME/SkillLibrary"
-```
-
-If the endpoint becomes unavailable, SkillRouter degrades gracefully to local lexical retrieval and reports `degraded_reason` via `health()`.
-
----
-
-## Security Model & Testing
-
-- **Safe runtime & guarded installation:** `skillrouter` treats skills as data, never executes scripts inside skills, rejects path traversal and escaping symlinks during `install_skill` and `--auto-ingest`, re-verifies path containment on every read, and enforces file/response size caps.
-- **Opt-in auto-ingest:** `--auto-ingest` is disabled by default (`--auto-ingest=false`); when explicitly enabled (`--auto-ingest-interval`, default `30s`), it monitors `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/skills`, and `~/.gemini/antigravity/skills`, protecting `.system`, `find-skills`, symlinks, and conflicts while archiving migrated copies before pruning.
-- **Verified prebuilt releases & no blind deletion:** `install.sh` enforces SHA-256 verification against `checksums.txt` before installing; `skillctl` takes off-tree snapshots before mutations and writes verified `.tar.gz` archives before removing identical duplicates.
-
-Run the test suite (Go 1.25+ for engine development tests; Python 3.10+ for CLI tests):
-
-```bash
-go test -race ./...
-go vet ./...
-python3 -B -m unittest discover -s tools/tests -v
-```
-
-Run the retrieval evaluation benchmarks (`eval/` and `benchmarks/`):
-
-```bash
-go run ./cmd/skillrouter-eval --skills-dir /path/to/skills --corpus eval/corpus.jsonl
-python3 benchmarks/run_eval.py --binary "$HOME/.local/bin/skillrouter" --skills-dir /path/to/skills --suite benchmarks/dev_24.jsonl
-```
+| **[Complete Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** | Full architecture, all 6 [MCP tools](docs/GUIDE.md#mcp-tools-reference), all [`skillctl` commands](docs/GUIDE.md#skillctl-cli-reference), [weekly update workflow](docs/GUIDE.md#safe-weekly-update-workflow), [`--auto-ingest` rules](docs/GUIDE.md#optional-auto-ingest-watcher), [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search), [platform support](docs/GUIDE.md#platform-support), [security model](docs/GUIDE.md#security-model), [benchmarks & tests](docs/GUIDE.md#benchmarks-and-testing), and [troubleshooting](docs/GUIDE.md#troubleshooting). |
+| **[AI Setup Skill (`SKILL.md`)](SKILL.md)** | Step-by-step automated installation, migration, and verification protocol for coding agents. |
+| **[Retrieval Eval (`eval/README.md`)](eval/README.md)** | Harness-agnostic evaluation corpus, protected holdout design, and lexical baseline metrics. |
 
 ---
 
 ## License & Acknowledgements
 
-Released under the [MIT License](LICENSE). Built on top of the MIT-licensed [`mhingston/skillrouter`](https://github.com/mhingston/skillrouter) runtime retrieval engine, extended with Unicode/Arabic retrieval, calibrated abstention, progressive-disclosure paging, live auto-reload, and the `skillctl` lifecycle & safe migration suite.
+Released under the [MIT License](LICENSE). Built on top of the MIT-licensed [`mhingston/skillrouter`](https://github.com/mhingston/skillrouter) runtime retrieval engine, extended with Unicode/Arabic retrieval, calibrated abstention, progressive-disclosure paging, live auto-reload, direct MCP installation, opt-in auto-ingest, and the `skillctl` lifecycle & safe migration suite.

@@ -12,19 +12,20 @@ SkillRouter pairs a **prebuilt sub-millisecond Go MCP server (`skillrouter`)** w
 
 ## Quick Start: Let Your AI Install It (30 Seconds)
 
-**No Go compiler required.** Copy and paste this single prompt into **Claude Code, Codex, Cursor, Gemini CLI**, or any coding agent:
+**No Go compiler required.** Copy and paste this single prompt into **Claude Code, Codex, Cursor, Gemini CLI, Antigravity**, or any coding agent:
 
 ```text
-Clone https://github.com/tqagxtqagx-sys/skillrouter.git, read SKILL.md in its root, and set up SkillRouter for me: install the prebuilt SHA-256-verified binary via ./install.sh (no Go required), initialize ~/SkillLibrary, run `skillctl migrate --dry-run` and show me the report before running `--apply`, back up my MCP config before wiring skillrouter, and verify with `skillctl doctor --strict`.
+Clone https://github.com/tqagxtqagx-sys/skillrouter.git, read SKILL.md in its root, and set up SkillRouter for me: first check if I already have a central skill library before creating ~/SkillLibrary, install the prebuilt SHA-256-verified binary and skillctl via ./install.sh (no Go required), preview `skillctl migrate --dry-run` before `--apply`, preview `skillctl connect --client auto --dry-run` before `--apply`, and verify with `skillctl doctor --strict`.
 ```
 
-Prefer terminal commands? Run it yourself in 4 lines (requires only **Python 3.10+** for `skillctl`):
+Prefer terminal commands? Run it yourself (requires only **Python 3.10+** for `skillctl`):
 
 ```bash
 git clone https://github.com/tqagxtqagx-sys/skillrouter.git && cd skillrouter
-./install.sh                                                       # Downloads prebuilt binary + verifies SHA-256
-python3 tools/skillctl.py init --library "$HOME/SkillLibrary"
-python3 tools/skillctl.py --root "$HOME/SkillLibrary" migrate --dry-run
+./install.sh                                      # Installs verified skillrouter + skillctl into ~/.local/bin
+skillctl init --library "$HOME/SkillLibrary"
+skillctl migrate --dry-run                        # Preview safe migration, then re-run with --apply
+skillctl connect --client auto --dry-run          # Preview detected agents, then re-run with --apply
 ```
 
 ---
@@ -81,38 +82,66 @@ Each figure below is scoped to its specific operation rather than a blanket clai
 
 ---
 
-## Manual Setup & MCP Configuration
+## Setup & Connect Your AI Agents
+
+Install `skillrouter` + `skillctl`, initialize your library, and migrate scattered native skills safely:
 
 ```bash
-# 1. Install prebuilt skillrouter binary into ~/.local/bin/skillrouter (falls back to go build only if needed)
-./install.sh
-
-# 2. Initialize centralized SkillLibrary (defaults to ~/SkillLibrary)
-python3 tools/skillctl.py init --library "$HOME/SkillLibrary"
-
-# 3. Preview migration first (read-only), then apply safely
-python3 tools/skillctl.py --root "$HOME/SkillLibrary" migrate --dry-run
-python3 tools/skillctl.py --root "$HOME/SkillLibrary" migrate --apply --on-conflict skip
-
-# 4. Back up your MCP config before editing, then verify library health
-python3 tools/skillctl.py backup-config /path/to/your-mcp-config.json
-python3 tools/skillctl.py --root "$HOME/SkillLibrary" doctor --strict
+./install.sh                                                 # Installs ~/.local/bin/skillrouter (SHA-256 verified) + ~/.local/bin/skillctl
+skillctl init --library "$HOME/SkillLibrary"
+skillctl --root "$HOME/SkillLibrary" migrate --dry-run
+skillctl --root "$HOME/SkillLibrary" migrate --apply --on-conflict skip
+skillctl --root "$HOME/SkillLibrary" doctor --strict
 ```
 
 *(Need to build from source instead? Pass `./install.sh --from-source` or run `CGO_ENABLED=0 go build -o "$HOME/.local/bin/skillrouter" ./cmd/skillrouter` with Go 1.25+.)*
 
-### Wire into your MCP client
+### Connect to MCP Clients (3 Easy Options)
 
-**JSON MCP config (Claude Code / Cursor / Gemini / generic MCP clients):**
+#### 1. Automatic Connect (Recommended)
+
+Detect only the AI agents actually installed on your machine (**Claude Code, Codex, Cursor, Gemini CLI, and Antigravity**), take automatic timestamped backups via `backup-config`, and write real expanded paths without disturbing existing settings:
+
+```bash
+skillctl connect --client auto --dry-run   # Preview detected clients (0 files modified)
+skillctl connect --client auto --apply     # Back up configs and connect detected agents
+```
+
+*(You can also target one client with `--client claude|codex|cursor|gemini|antigravity`, or pass custom `--root` / `--binary` paths.)*
+
+#### 2. One-Line CLI Commands (Claude Code & Codex)
+
+```bash
+# Claude Code
+claude mcp add --scope user skillrouter -- "$HOME/.local/bin/skillrouter" --skills-dir "$HOME/SkillLibrary"
+
+# Codex
+codex mcp add skillrouter -- "$HOME/.local/bin/skillrouter" --skills-dir "$HOME/SkillLibrary"
+```
+
+#### 3. Manual Configuration (JSON / TOML)
+
+<details>
+<summary>Show manual JSON &amp; TOML config snippets (Claude Code, Cursor, Gemini CLI, Antigravity, Codex)</summary>
+
+Back up your existing config first with `skillctl backup-config <path>`, and replace paths with your real expanded `$HOME` paths:
+
+- **Claude Code:** `~/.claude.json`
+- **Cursor:** `~/.cursor/mcp.json`
+- **Gemini CLI:** `~/.gemini/settings.json`
+- **Antigravity:** `~/.gemini/antigravity/mcp_config.json`
+- **Codex:** `~/.codex/config.toml`
+
+**JSON MCP config (Claude Code, Cursor, Gemini CLI, Antigravity):**
 
 ```json
 {
   "mcpServers": {
     "skillrouter": {
-      "command": "/ABSOLUTE/PATH/TO/.local/bin/skillrouter",
+      "command": "/path/to/home/.local/bin/skillrouter",
       "args": [
         "--skills-dir",
-        "/ABSOLUTE/PATH/TO/SkillLibrary"
+        "/path/to/home/SkillLibrary"
       ]
     }
   }
@@ -123,11 +152,13 @@ python3 tools/skillctl.py --root "$HOME/SkillLibrary" doctor --strict
 
 ```toml
 [mcp_servers.skillrouter]
-command = "/ABSOLUTE/PATH/TO/.local/bin/skillrouter"
-args = ["--skills-dir", "/ABSOLUTE/PATH/TO/SkillLibrary"]
+command = "/path/to/home/.local/bin/skillrouter"
+args = ["--skills-dir", "/path/to/home/SkillLibrary"]
 ```
 
 You can also pass multiple roots (`--skills-dir ~/skills/team --skills-dir ~/SkillLibrary`) or set `SKILLROUTER_SKILLS_DIRS` using your OS path separator (`:` on macOS/Linux, `;` on Windows).
+
+</details>
 
 ---
 
@@ -169,6 +200,7 @@ python3 tools/skillctl.py --root /tmp/demo-skills doctor --strict
 | `skillctl init --library <path>` | Create clean `INVENTORY.md`, `ROUTING.md`, `skills.lock.json`, and `.gitignore`. |
 | `skillctl migrate --dry-run` | Preview native folder migration (unique, identical duplicates, conflicts, `.system` skipped). |
 | `skillctl migrate --apply` | Copy unique skills, archive (`.tar.gz`) & remove identical duplicates, protect conflicts (`--on-conflict skip\|keep-both\|ask`). |
+| `skillctl connect --client auto --dry-run \| --apply` | Auto-detect installed agents (Claude Code, Codex, Cursor, Gemini CLI, Antigravity), back up configs, and wire `skillrouter` safely. |
 | `skillctl add <source>` | Install validated skill(s) from a local folder or GitHub repository (`owner/repo`, `owner/repo@skill`, URL). |
 | `skillctl update --all \| <name>` | Update GitHub-tracked skills recorded in `skills.lock.json` via atomic stage-and-swap. |
 | `skillctl remove <name>` | Remove a skill after taking an automatic off-tree backup snapshot. |

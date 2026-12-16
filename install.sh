@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Fast prebuilt binary installer for SkillRouter (with SHA-256 verification and optional Go fallback).
+# Fast prebuilt binary installer for SkillRouter + skillctl CLI (with SHA-256 verification and optional Go fallback).
 set -eu
 
 REPO="${SKILLROUTER_REPO:-tqagxtqagx-sys/skillrouter}"
@@ -242,6 +242,26 @@ install_from_go_source() {
   return 0
 }
 
+install_skillctl() {
+  SKILLCTL_SRC=""
+  if [ -f "$SCRIPT_DIR/tools/skillctl.py" ]; then
+    SKILLCTL_SRC="$SCRIPT_DIR/tools/skillctl.py"
+  elif [ -f "$TMP_DIR/extract/skillctl.py" ]; then
+    SKILLCTL_SRC="$TMP_DIR/extract/skillctl.py"
+  fi
+
+  if [ -z "$SKILLCTL_SRC" ]; then
+    echo "note: tools/skillctl.py not found locally; skipped installing skillctl CLI." >&2
+    return 0
+  fi
+
+  mkdir -p "$INSTALL_DIR"
+  cp "$SKILLCTL_SRC" "$TMP_DIR/skillctl"
+  chmod 0755 "$TMP_DIR/skillctl"
+  mv -f "$TMP_DIR/skillctl" "$INSTALL_DIR/skillctl"
+  echo "Installed skillctl CLI -> $INSTALL_DIR/skillctl"
+}
+
 INSTALLED=0
 if [ "$FROM_SOURCE" -eq 0 ]; then
   if install_from_prebuilt; then
@@ -261,6 +281,8 @@ if [ "$INSTALLED" -eq 0 ]; then
   fi
 fi
 
+install_skillctl
+
 INSTALLED_VER="$("$INSTALL_DIR/$BIN_NAME" --version 2>/dev/null || echo unknown)"
 echo "Verified binary: $INSTALL_DIR/$BIN_NAME (version $INSTALLED_VER)"
 
@@ -270,3 +292,7 @@ case ":${PATH:-}:" in
     echo "note: '$INSTALL_DIR' is not in your PATH. Add: export PATH=\"$INSTALL_DIR:\$PATH\""
     ;;
 esac
+
+echo ""
+echo "Quick connect (preview detected agents safely, then re-run with --apply):"
+echo "  skillctl connect --client auto --dry-run"

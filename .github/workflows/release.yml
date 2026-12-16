@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional existing tag to publish (e.g. v0.3.0); leave empty to build artifacts only'
+        description: 'Optional existing tag to publish (e.g. v0.4.0); leave empty to build artifacts only'
         required: false
         type: string
 
@@ -59,7 +59,7 @@ jobs:
 
           VERSION="${TAG#v}"
           if [ -z "${VERSION}" ]; then
-            VERSION="0.3.0-dev"
+            VERSION="0.4.0-dev"
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
@@ -89,7 +89,7 @@ jobs:
               -ldflags="-s -w -X github.com/mhingston/skillrouter/internal/server.Version=${VERSION}" \
               -o "${STAGE}/${BIN_NAME}" ./cmd/skillrouter
 
-            cp LICENSE README.md "${STAGE}/"
+            cp LICENSE README.md tools/skillctl.py "${STAGE}/"
 
             if [ "${GOOS}" = "linux" ] && [ "${GOARCH}" = "amd64" ]; then
               GOT_VER="$("${STAGE}/${BIN_NAME}" --version)"
@@ -101,9 +101,9 @@ jobs:
 
             ARCHIVE="skillrouter_${GOOS}_${GOARCH}.${EXT}"
             if [ "${EXT}" = "tar.gz" ]; then
-              tar -C "${STAGE}" -czf "dist/${ARCHIVE}" "${BIN_NAME}" LICENSE README.md
+              tar -C "${STAGE}" -czf "dist/${ARCHIVE}" "${BIN_NAME}" LICENSE README.md skillctl.py
             else
-              (cd "${STAGE}" && zip -q "${GITHUB_WORKSPACE}/dist/${ARCHIVE}" "${BIN_NAME}" LICENSE README.md)
+              (cd "${STAGE}" && zip -q "${GITHUB_WORKSPACE}/dist/${ARCHIVE}" "${BIN_NAME}" LICENSE README.md skillctl.py)
             fi
             rm -rf "${STAGE}"
           done

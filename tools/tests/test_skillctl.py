@@ -702,7 +702,7 @@ class SkillCtlUnitTests(unittest.TestCase):
             stage = base / "stage"
             stage.mkdir()
             fake_bin = stage / "skillrouter"
-            fake_bin.write_text("#!/usr/bin/env sh\necho 0.3.0\n", encoding="utf-8")
+            fake_bin.write_text("#!/usr/bin/env sh\necho 0.4.0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
 
             asset_name = "skillrouter_linux_amd64.tar.gz"
@@ -729,10 +729,14 @@ class SkillCtlUnitTests(unittest.TestCase):
             )
             self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
             self.assertTrue((bin_out / "skillrouter").is_file())
+            self.assertTrue((bin_out / "skillctl").is_file())
+            self.assertTrue(os.access(bin_out / "skillctl", os.X_OK))
             self.assertIn("Installed prebuilt SkillRouter", res_ok.stdout)
-            self.assertIn("version 0.3.0", res_ok.stdout)
+            self.assertIn("Installed skillctl CLI", res_ok.stdout)
+            self.assertIn("version 0.4.0", res_ok.stdout)
+            self.assertIn("skillctl connect --client auto --dry-run", res_ok.stdout)
 
-            # Tamper with checksums.txt -> installer MUST abort and NOT install binary
+            # Tamper with checksums.txt -> installer MUST abort and NOT install binary or skillctl
             sums_path.write_text(f"{'0' * 64}  {asset_name}\n", encoding="utf-8")
             bin_bad = base / "bin_bad"
             res_bad = subprocess.run(
@@ -744,6 +748,481 @@ class SkillCtlUnitTests(unittest.TestCase):
             self.assertNotEqual(res_bad.returncode, 0)
             self.assertIn("SHA-256 checksum mismatch", res_bad.stderr)
             self.assertFalse((bin_bad / "skillrouter").exists())
+            self.assertFalse((bin_bad / "skillctl").exists())
+
+    def test_connect_auto_detects_only_installed_clients_and_preserves_settings(self) -> None:
+        import tomllib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            state_dir = base / "state"
+            lib = base / "MySkillLibrary"
+            lib.mkdir()
+            fake_bin = fake_home / ".local" / "bin" / "skillrouter"
+            fake_bin.parent.mkdir(parents=True)
+            fake_bin.write_text("#!/usr/bin/env sh\necho 0.4.0\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+            # Populate ONLY Claude Code, Codex, and Antigravity (intentionally NO Cursor and NO Gemini CLI settings.json)
+            claude_cfg = fake_home / ".claude.json"
+            claude_orig = json.dumps(
+                {
+                    "numStartups": 42,
+                    "projects": {"/demo/proj": {"hasTrustDialogAccepted": True}},
+                    "mcpServers": {"existing": {"command": "npx", "args": ["-y", "demo-mcp"]}},
+                },
+                indent=2,
+            ) + "\n"
+            claude_cfg.write_text(claude_orig, encoding="utf-8")
+
+            codex_cfg = fake_home / ".codex" / "config.toml"
+            codex_cfg.parent.mkdir(parents=True)
+            codex_orig = (
+                '# User Codex config\n'
+                'model = "gpt-5"\n'
+                '\n'
+                '[features]\n'
+                'shell_snapshot = true\n'
+                '\n'
+                '[mcp_servers.context7]\n'
+                'command = "npx"\n'
+                'args = ["-y", "@upstash/context7-mcp"]\n'
+            )
+            codex_cfg.write_text(codex_orig, encoding="utf-8")
+
+            ag_cfg = fake_home / ".gemini" / "antigravity" / "mcp_config.json"
+            ag_cfg.parent.mkdir(parents=True)
+            ag_orig = json.dumps(
+                {"mcpServers": {"graphify": {"command": "python3", "args": ["-m", "graphify.serve"]}}},
+                indent=2,
+            ) + "\n"
+            ag_cfg.write_text(ag_orig, encoding="utf-8")
+
+            old_home = os.environ.get("HOME")
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["HOME"] = str(fake_home)
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                # 1. Dry-run detects only Claude, Codex, Antigravity (NOT Cursor, NOT Gemini CLI!)
+                dry_buf = io.StringIO()
+                with redirect_stdout(dry_buf):
+                    rc = skillctl.main(
+                        ["connect", "--client", "auto", "--dry-run", "--root", str(lib), "--json"]
+                    )
+                self.assertEqual(rc, 0)
+                dry_rep = json.loads(dry_buf.getvalue())
+                self.assertEqual(dry_rep["mode"], "dry-run")
+                self.assertEqual(
+                    [t["client"] for t in dry_rep["targets"]],
+                    ["claude", "codex", "antigravity"],
+                )
+                self.assertEqual(sorted(dry_rep["skipped_clients"]), ["cursor", "gemini"])
+                self.assertEqual(dry_rep["binary"], str(fake_bin.resolve()))
+                self.assertEqual(dry_rep["library_root"], str(lib.resolve()))
+                self.assertNotIn("/ABSOLUTE/PATH/TO/", dry_rep["binary"])
+                self.assertNotIn("/ABSOLUTE/PATH/TO/", dry_rep["library_root"])
+                # Dry-run must not modify any file or create backups
+                self.assertEqual(claude_cfg.read_text(encoding="utf-8"), claude_orig)
+                self.assertEqual(codex_cfg.read_text(encoding="utf-8"), codex_orig)
+                self.assertEqual(ag_cfg.read_text(encoding="utf-8"), ag_orig)
+                self.assertFalse((state_dir / "external-configs").exists())
+
+                # 2. Apply takes timestamped backups and updates all 3 safely
+                app_buf = io.StringIO()
+                with redirect_stdout(app_buf):
+                    rc = skillctl.main(
+                        ["connect", "--client", "auto", "--apply", "--root", str(lib), "--json"]
+                    )
+                self.assertEqual(rc, 0)
+                app_rep = json.loads(app_buf.getvalue())
+                self.assertEqual(app_rep["mode"], "apply")
+                self.assertEqual(app_rep["errors"], [])
+
+                by_client = {t["client"]: t for t in app_rep["targets"]}
+                for cid, orig_txt in (("claude", claude_orig), ("codex", codex_orig), ("antigravity", ag_orig)):
+                    self.assertEqual(by_client[cid]["action"], "add")
+                    bak = Path(by_client[cid]["backup_path"])
+                    self.assertTrue(bak.is_file(), f"missing backup for {cid}")
+                    self.assertEqual(bak.read_text(encoding="utf-8"), orig_txt)
+
+                # Claude JSON preserved existing keys & added skillrouter with real paths
+                claude_new = json.loads(claude_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(claude_new["numStartups"], 42)
+                self.assertIn("/demo/proj", claude_new["projects"])
+                self.assertIn("existing", claude_new["mcpServers"])
+                self.assertEqual(
+                    claude_new["mcpServers"]["skillrouter"],
+                    {"command": str(fake_bin.resolve()), "args": ["--skills-dir", str(lib.resolve())]},
+                )
+
+                # Codex TOML preserved comments, model, features, context7, and added skillrouter
+                codex_text = codex_cfg.read_text(encoding="utf-8")
+                self.assertIn("# User Codex config", codex_text)
+                codex_parsed = tomllib.loads(codex_text)
+                self.assertEqual(codex_parsed["model"], "gpt-5")
+                self.assertTrue(codex_parsed["features"]["shell_snapshot"])
+                self.assertEqual(codex_parsed["mcp_servers"]["context7"]["command"], "npx")
+                self.assertEqual(
+                    codex_parsed["mcp_servers"]["skillrouter"],
+                    {"command": str(fake_bin.resolve()), "args": ["--skills-dir", str(lib.resolve())]},
+                )
+
+                # Antigravity JSON preserved graphify & added skillrouter
+                ag_new = json.loads(ag_cfg.read_text(encoding="utf-8"))
+                self.assertIn("graphify", ag_new["mcpServers"])
+                self.assertEqual(
+                    ag_new["mcpServers"]["skillrouter"],
+                    {"command": str(fake_bin.resolve()), "args": ["--skills-dir", str(lib.resolve())]},
+                )
+
+                # Uninstalled clients must NOT be touched or created
+                self.assertFalse((fake_home / ".cursor").exists())
+                self.assertFalse((fake_home / ".gemini" / "settings.json").exists())
+
+                # 3. Second --apply is idempotent (unchanged, no extra backups)
+                again_buf = io.StringIO()
+                with redirect_stdout(again_buf):
+                    rc = skillctl.main(
+                        ["connect", "--client", "auto", "--apply", "--root", str(lib), "--json"]
+                    )
+                self.assertEqual(rc, 0)
+                again_rep = json.loads(again_buf.getvalue())
+                for item in again_rep["targets"]:
+                    self.assertEqual(item["action"], "unchanged")
+                    self.assertIsNone(item["backup_path"])
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
+    def test_connect_individual_clients_cursor_gemini_antigravity_and_codex_toml_updates(self) -> None:
+        import tomllib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            state_dir = base / "state"
+            lib1 = base / "LibOne"
+            lib2 = base / "LibTwo"
+            lib1.mkdir()
+            lib2.mkdir()
+            bin1 = base / "bin" / "skillrouter-v1"
+            bin2 = base / "bin" / "skillrouter-v2"
+            bin1.parent.mkdir(parents=True)
+            bin1.write_text("#!/usr/bin/env sh\necho 0.4.0\n", encoding="utf-8")
+            bin2.write_text("#!/usr/bin/env sh\necho 0.4.0\n", encoding="utf-8")
+
+            old_home = os.environ.get("HOME")
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["HOME"] = str(fake_home)
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                # 0. Claude Code: explicit create when missing, then update while preserving top-level keys
+                cl_buf = io.StringIO()
+                with redirect_stdout(cl_buf):
+                    rc = skillctl.main(
+                        [
+                            "connect",
+                            "--client",
+                            "claude",
+                            "--root",
+                            str(lib1),
+                            "--binary",
+                            str(bin1),
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                cl_rep = json.loads(cl_buf.getvalue())
+                self.assertEqual(cl_rep["targets"][0]["action"], "create")
+                cl_cfg = fake_home / ".claude.json"
+                cl_data = json.loads(cl_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    cl_data["mcpServers"]["skillrouter"],
+                    {"command": str(bin1.resolve()), "args": ["--skills-dir", str(lib1.resolve())]},
+                )
+
+                # 1. Cursor: explicit create when missing, then update while preserving extra 'env' key
+                c_buf = io.StringIO()
+                with redirect_stdout(c_buf):
+                    rc = skillctl.main(
+                        [
+                            "--root",
+                            str(lib1),
+                            "connect",
+                            "--client",
+                            "cursor",
+                            "--binary",
+                            str(bin1),
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                c_rep = json.loads(c_buf.getvalue())
+                self.assertEqual(c_rep["targets"][0]["action"], "create")
+                self.assertIsNone(c_rep["targets"][0]["backup_path"])
+
+                cursor_cfg = fake_home / ".cursor" / "mcp.json"
+                cursor_data = json.loads(cursor_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(cursor_data["mcpServers"]["skillrouter"]["command"], str(bin1.resolve()))
+                self.assertEqual(cursor_data["mcpServers"]["skillrouter"]["args"], ["--skills-dir", str(lib1.resolve())])
+
+                # Inject custom env field on skillrouter and verify update preserves it + backs up first
+                cursor_data["mcpServers"]["skillrouter"]["env"] = {"SKILLROUTER_EMBEDDING_MODEL": "nomic-embed-text"}
+                cursor_cfg.write_text(json.dumps(cursor_data, indent=2) + "\n", encoding="utf-8")
+
+                c_upd = io.StringIO()
+                with redirect_stdout(c_upd):
+                    rc = skillctl.main(
+                        [
+                            "connect",
+                            "--client",
+                            "cursor",
+                            "--root",
+                            str(lib2),
+                            "--binary",
+                            str(bin2),
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                c_upd_rep = json.loads(c_upd.getvalue())
+                self.assertEqual(c_upd_rep["targets"][0]["action"], "update")
+                self.assertTrue(Path(c_upd_rep["targets"][0]["backup_path"]).is_file())
+                cursor_after = json.loads(cursor_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(cursor_after["mcpServers"]["skillrouter"]["command"], str(bin2.resolve()))
+                self.assertEqual(cursor_after["mcpServers"]["skillrouter"]["args"], ["--skills-dir", str(lib2.resolve())])
+                self.assertEqual(
+                    cursor_after["mcpServers"]["skillrouter"]["env"],
+                    {"SKILLROUTER_EMBEDDING_MODEL": "nomic-embed-text"},
+                )
+
+                # 2. Gemini CLI: existing settings.json preserves theme + other mcpServers
+                gemini_cfg = fake_home / ".gemini" / "settings.json"
+                gemini_cfg.parent.mkdir(parents=True)
+                gemini_cfg.write_text(
+                    json.dumps(
+                        {
+                            "theme": "Default",
+                            "mcpServers": {"fetch": {"command": "uvx", "args": ["mcp-server-fetch"]}},
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                g_buf = io.StringIO()
+                with redirect_stdout(g_buf):
+                    rc = skillctl.main(
+                        [
+                            "connect",
+                            "--client",
+                            "gemini",
+                            "--root",
+                            str(lib1),
+                            "--binary",
+                            str(bin1),
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                g_rep = json.loads(g_buf.getvalue())
+                self.assertEqual(g_rep["targets"][0]["action"], "add")
+                self.assertTrue(Path(g_rep["targets"][0]["backup_path"]).is_file())
+                gemini_after = json.loads(gemini_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(gemini_after["theme"], "Default")
+                self.assertIn("fetch", gemini_after["mcpServers"])
+                self.assertEqual(gemini_after["mcpServers"]["skillrouter"]["command"], str(bin1.resolve()))
+
+                # 3. Antigravity: explicit create and update
+                ag_buf = io.StringIO()
+                with redirect_stdout(ag_buf):
+                    rc = skillctl.main(
+                        [
+                            "connect",
+                            "--client",
+                            "antigravity",
+                            "--root",
+                            str(lib2),
+                            "--binary",
+                            str(bin2),
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                ag_cfg = fake_home / ".gemini" / "antigravity" / "mcp_config.json"
+                self.assertTrue(ag_cfg.is_file())
+                ag_data = json.loads(ag_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(
+                    ag_data["mcpServers"]["skillrouter"],
+                    {"command": str(bin2.resolve()), "args": ["--skills-dir", str(lib2.resolve())]},
+                )
+
+                # 4. Codex TOML: update complex existing section with multiline args, subtable, and fake header in multiline string
+                codex_cfg = fake_home / ".codex" / "config.toml"
+                codex_cfg.parent.mkdir(parents=True)
+                complex_toml = (
+                    'model = "o3"\n'
+                    '\n'
+                    '[notes]\n'
+                    'text = """\n'
+                    '[mcp_servers.skillrouter]\n'
+                    'command = "decoy"\n'
+                    '"""\n'
+                    '\n'
+                    '[mcp_servers.skillrouter]\n'
+                    '# Keep this comment\n'
+                    'command = "/old/path/skillrouter"\n'
+                    'args = [\n'
+                    '  "--skills-dir",\n'
+                    '  "/old/skills",\n'
+                    ']\n'
+                    'startup_timeout_sec = 25\n'
+                    '\n'
+                    '[mcp_servers.skillrouter.env]\n'
+                    'SKILLROUTER_EMBEDDING_URL = "http://localhost:11434/v1/embeddings"\n'
+                    '\n'
+                    '[mcp_servers.other]\n'
+                    'command = "other-bin"\n'
+                    'args = ["--flag"]\n'
+                )
+                codex_cfg.write_text(complex_toml, encoding="utf-8")
+
+                cx_buf = io.StringIO()
+                with redirect_stdout(cx_buf):
+                    rc = skillctl.main(
+                        [
+                            "connect",
+                            "--client",
+                            "codex",
+                            "--root",
+                            str(lib2),
+                            "--binary",
+                            str(bin2),
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                cx_rep = json.loads(cx_buf.getvalue())
+                self.assertEqual(cx_rep["targets"][0]["action"], "update")
+                self.assertTrue(Path(cx_rep["targets"][0]["backup_path"]).is_file())
+
+                updated_toml = codex_cfg.read_text(encoding="utf-8")
+                self.assertIn("# Keep this comment", updated_toml)
+                parsed = tomllib.loads(updated_toml)
+                self.assertIn('command = "decoy"', parsed["notes"]["text"])
+                self.assertEqual(parsed["mcp_servers"]["skillrouter"]["command"], str(bin2.resolve()))
+                self.assertEqual(parsed["mcp_servers"]["skillrouter"]["args"], ["--skills-dir", str(lib2.resolve())])
+                self.assertEqual(parsed["mcp_servers"]["skillrouter"]["startup_timeout_sec"], 25)
+                self.assertEqual(
+                    parsed["mcp_servers"]["skillrouter"]["env"]["SKILLROUTER_EMBEDDING_URL"],
+                    "http://localhost:11434/v1/embeddings",
+                )
+                self.assertEqual(parsed["mcp_servers"]["other"]["command"], "other-bin")
+
+                # 5. Codex TOML inline table upgrade inside [mcp_servers]
+                inline_toml = (
+                    '[mcp_servers]\n'
+                    'skillrouter = { command = "/old/bin", args = ["--skills-dir", "/old/lib"], startup_timeout_sec = 15 }\n'
+                    'other = { command = "keep-me", args = [] }\n'
+                )
+                codex_cfg.write_text(inline_toml, encoding="utf-8")
+                cx_inl = io.StringIO()
+                with redirect_stdout(cx_inl):
+                    rc = skillctl.main(
+                        [
+                            "connect",
+                            "--client",
+                            "codex",
+                            "--root",
+                            str(lib1),
+                            "--binary",
+                            str(bin1),
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                parsed_inl = tomllib.loads(codex_cfg.read_text(encoding="utf-8"))
+                self.assertEqual(parsed_inl["mcp_servers"]["skillrouter"]["command"], str(bin1.resolve()))
+                self.assertEqual(parsed_inl["mcp_servers"]["skillrouter"]["args"], ["--skills-dir", str(lib1.resolve())])
+                self.assertEqual(parsed_inl["mcp_servers"]["skillrouter"]["startup_timeout_sec"], 15)
+                self.assertEqual(parsed_inl["mcp_servers"]["other"]["command"], "keep-me")
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
+    def test_connect_fails_closed_on_corrupt_configs_and_handles_empty_auto(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            fake_home = base / "home"
+            fake_home.mkdir()
+            state_dir = base / "state"
+            lib = base / "Lib"
+            lib.mkdir()
+
+            old_home = os.environ.get("HOME")
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["HOME"] = str(fake_home)
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                # Auto mode on clean home prints helpful human output and returns 0
+                empty_buf = io.StringIO()
+                with redirect_stdout(empty_buf):
+                    rc = skillctl.main(["connect", "--client", "auto", "--dry-run", "--root", str(lib)])
+                self.assertEqual(rc, 0)
+                self.assertIn("Detected clients:  none found", empty_buf.getvalue())
+
+                # Corrupt JSON fails closed without modifying file
+                bad_cursor = fake_home / ".cursor" / "mcp.json"
+                bad_cursor.parent.mkdir(parents=True)
+                bad_cursor.write_text("{not valid json", encoding="utf-8")
+                err_json = io.StringIO()
+                with redirect_stdout(err_json):
+                    rc = skillctl.main(["connect", "--client", "cursor", "--apply", "--root", str(lib), "--json"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(bad_cursor.read_text(encoding="utf-8"), "{not valid json")
+                self.assertEqual(json.loads(err_json.getvalue())["targets"][0]["action"], "error")
+
+                # Corrupt TOML fails closed without modifying file
+                bad_codex = fake_home / ".codex" / "config.toml"
+                bad_codex.parent.mkdir(parents=True)
+                bad_codex.write_text("[mcp_servers\nbroken = \n", encoding="utf-8")
+                err_toml = io.StringIO()
+                with redirect_stdout(err_toml):
+                    rc = skillctl.main(["connect", "--client", "codex", "--apply", "--root", str(lib), "--json"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(bad_codex.read_text(encoding="utf-8"), "[mcp_servers\nbroken = \n")
+                self.assertEqual(json.loads(err_toml.getvalue())["targets"][0]["action"], "error")
+            finally:
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
 
 
 if __name__ == "__main__":

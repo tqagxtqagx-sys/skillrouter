@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mhingston/skillrouter/internal/catalog"
-	sreval "github.com/mhingston/skillrouter/internal/eval"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
+	sreval "github.com/tqagxtqagx-sys/skillrouter/internal/eval"
 )
 
 func TestAggregateOnlySelectsRedactedReport(t *testing.T) {

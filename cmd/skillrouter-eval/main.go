@@ -11,10 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/mhingston/skillrouter/internal/catalog"
-	"github.com/mhingston/skillrouter/internal/embed"
-	sreval "github.com/mhingston/skillrouter/internal/eval"
-	"github.com/mhingston/skillrouter/internal/search"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/embed"
+	sreval "github.com/tqagxtqagx-sys/skillrouter/internal/eval"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/search"
 )
 
 type dirsFlag []string

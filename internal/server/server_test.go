@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/mhingston/skillrouter/internal/catalog"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
 )
 
 func TestNewEngineNormalizesDefaultFileLimit(t *testing.T) {

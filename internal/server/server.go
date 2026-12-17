@@ -7,21 +7,21 @@ import (
 	"sync"
 	"time"
 
-	"github.com/mhingston/skillrouter/internal/catalog"
-	"github.com/mhingston/skillrouter/internal/search"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/search"
 	"golang.org/x/sync/singleflight"
 )
 
-var Version = "0.6.0"
+var Version = "0.6.1"
 
 const defaultStatTTL = 2 * time.Second
 
 const Instructions = `SkillRouter provides a near-zero-token Progressive Disclosure Agent Skills catalogue.
-1. Call search_skills with specific English task intent keywords (returns compact 1-line summaries).
+1. Call search_skills with concise task intent keywords in the user's language (English, Arabic, or domain/tool terms; returns compact 1-line summaries).
 2. Call read_skill for the single chosen skill (loads SKILL.md instructions only, plus compact resource counts/directories).
 3. Call read_resource only when a specific referenced file or directory listing (path="." or "references/") is needed; use start_line/end_line for large files.
-4. When the user asks to install or add a new skill (from GitHub or a local path), call install_skill directly so it is validated and stored in the central SkillLibrary instead of native agent directories.`
+4. When the user explicitly asks to install or add a new skill (from GitHub or a local path), call install_skill to preview first (dry_run defaults to true); pass dry_run=false only after explicit user confirmation so the skill is validated and stored in the central SkillLibrary instead of native agent directories.`
 
 const findSkillsURI = "skillrouter://find-skills"
 
@@ -116,7 +116,7 @@ func (e *Engine) reloadLocked(force bool) error {
 }
 
 type searchInput struct {
-	Query string `json:"query" jsonschema:"Specific English task intent and domain/tool keywords"`
+	Query string `json:"query" jsonschema:"Specific task intent and domain/tool keywords in the user's language (English, Arabic, or technical terms)"`
 	Limit int    `json:"limit,omitempty" jsonschema:"Maximum candidates to return (default 5, max 10)"`
 }
 
@@ -200,7 +200,7 @@ type reindexOutput struct {
 type installSkillInput struct {
 	Source     string `json:"source" jsonschema:"GitHub repository/tree URL (or owner/repo) or local skill directory path"`
 	Name       string `json:"name,omitempty" jsonschema:"Optional custom name for the installed skill"`
-	DryRun     bool   `json:"dry_run,omitempty" jsonschema:"Preview installation without modifying files (default false)"`
+	DryRun     *bool  `json:"dry_run,omitempty" jsonschema:"Preview installation without modifying files (default true; pass dry_run=false explicitly after user confirmation to write files)"`
 	OnConflict string `json:"on_conflict,omitempty" jsonschema:"Conflict policy when a skill already exists: 'skip' (default) or 'rename'"`
 }
 
@@ -239,7 +239,7 @@ func (e *Engine) MCPServer() *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "read_resource", Description: "Read a bounded line range of a skill resource (default 200 lines, cap 400 / 32KiB) or list a resource directory (path='.' or 'references/', cap 50)."}, e.readResource)
 	mcp.AddTool(s, &mcp.Tool{Name: "health", Description: "Report catalogue health, search mode, collisions, and whether skills changed on disk since the current index was built."}, e.health)
 	mcp.AddTool(s, &mcp.Tool{Name: "reindex", Description: "Rescan configured skill roots and rebuild the in-memory retrieval index."}, e.reindex)
-	mcp.AddTool(s, &mcp.Tool{Name: "install_skill", Description: "Install a validated Agent Skill from GitHub or a local directory into the primary central SkillLibrary (updates lockfile/inventory/routing and reloads index; never overwrites silently)."}, e.installSkill)
+	mcp.AddTool(s, &mcp.Tool{Name: "install_skill", Description: "Validate and install an Agent Skill from GitHub or a local directory into the primary central SkillLibrary (dry_run defaults to true for safe preview; pass dry_run=false explicitly after user confirmation to install, update metadata, and reload index; never overwrites silently)."}, e.installSkill)
 	return s
 }
 
@@ -462,12 +462,17 @@ func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input
 		return nil, installSkillOutput{}, err
 	}
 
+	dryRun := true
+	if input.DryRun != nil {
+		dryRun = *input.DryRun
+	}
+
 	primaryRoot := e.roots[0]
 	args := []string{"--root", primaryRoot, "add", source, "--on-conflict", onConflict, "--json"}
 	if customName != "" {
 		args = append(args, "--name", customName, "--rewrite-name")
 	}
-	if input.DryRun {
+	if dryRun {
 		args = append(args, "--dry-run")
 	}
 
@@ -499,14 +504,14 @@ func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input
 
 	out := installSkillOutput{
 		Status:      rep.Status,
-		DryRun:      input.DryRun,
+		DryRun:      dryRun,
 		OnConflict:  onConflict,
 		LibraryRoot: rep.LibraryRoot,
 		Installed:   rep.Installed,
 		Skipped:     rep.Skipped,
 	}
 
-	if !input.DryRun && len(rep.Installed) > 0 {
+	if !dryRun && len(rep.Installed) > 0 {
 		if err := e.reload(); err != nil {
 			return nil, installSkillOutput{}, fmt.Errorf("skill installed but index reload failed: %w", err)
 		}
@@ -520,8 +525,8 @@ func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input
 	e.mu.RUnlock()
 
 	switch {
-	case input.DryRun:
-		out.Message = fmt.Sprintf("dry-run complete: %d would install, %d skipped (0 files modified)", len(rep.Installed), len(rep.Skipped))
+	case dryRun:
+		out.Message = fmt.Sprintf("dry-run complete: %d would install, %d skipped (0 files modified; pass dry_run=false explicitly after user confirmation to install)", len(rep.Installed), len(rep.Skipped))
 	case len(rep.Installed) > 0:
 		out.Message = fmt.Sprintf("installed %d skill(s) into %s and reloaded index (%d total)", len(rep.Installed), rep.LibraryRoot, out.TotalSkills)
 	case len(rep.Skipped) > 0:

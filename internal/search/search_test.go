@@ -3,7 +3,7 @@ package search
 import (
 	"testing"
 
-	"github.com/mhingston/skillrouter/internal/catalog"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
 )
 
 type fakeEmbedder struct{}

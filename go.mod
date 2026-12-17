@@ -1,4 +1,4 @@
-module github.com/mhingston/skillrouter
+module github.com/tqagxtqagx-sys/skillrouter
 
 go 1.25.0
 

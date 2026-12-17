@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mhingston/skillrouter/internal/server"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/server"
 )
 
 func testSkillctlPath(t *testing.T) []string {

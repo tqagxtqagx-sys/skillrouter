@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/mhingston/skillrouter/internal/search"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/search"
 )
 
 type fakeSearcher map[string][]string

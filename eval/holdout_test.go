@@ -9,7 +9,7 @@ import (
 	"regexp"
 	"testing"
 
-	sreval "github.com/mhingston/skillrouter/internal/eval"
+	sreval "github.com/tqagxtqagx-sys/skillrouter/internal/eval"
 )
 
 type holdoutManifest struct {

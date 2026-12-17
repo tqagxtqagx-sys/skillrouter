@@ -1,12 +1,13 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -140,6 +141,8 @@ class SkillCtlUnitTests(unittest.TestCase):
             self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
 
     def test_update_from_git_upstream(self) -> None:
+        from unittest import mock
+
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             upstream = base / "upstream-repo"
@@ -175,21 +178,43 @@ class SkillCtlUnitTests(unittest.TestCase):
                 },
             )
 
-            # Up-to-date check
-            self.assertEqual(skillctl.main(["--root", str(lib), "update", "--all"]), 0)
+            with mock.patch.dict(os.environ, {"SKILLCTL_ALLOW_LOCAL_GIT_REPOS": "1"}):
+                # Up-to-date check
+                self.assertEqual(skillctl.main(["--root", str(lib), "update", "--all"]), 0)
 
-            # Commit v2 in upstream
-            write_skill(upstream / "my-git-skill", "my-git-skill", "Version 2", "# v2 updated\n")
-            subprocess.run(["git", "-C", str(upstream), "add", "-A"], check=True)
-            subprocess.run(["git", "-C", str(upstream), "commit", "-m", "v2"], check=True, capture_output=True)
-            sha2 = subprocess.run(
-                ["git", "-C", str(upstream), "rev-parse", "HEAD"],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout.strip()
+                # Commit v2 in upstream
+                write_skill(upstream / "my-git-skill", "my-git-skill", "Version 2", "# v2 updated\n")
+                subprocess.run(["git", "-C", str(upstream), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(upstream), "commit", "-m", "v2"], check=True, capture_output=True)
+                sha2 = subprocess.run(
+                    ["git", "-C", str(upstream), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
 
-            self.assertEqual(skillctl.main(["--root", str(lib), "update", "--all"]), 0)
+                captured: list[tuple[list[str], dict[str, str], object]] = []
+                real_run = subprocess.run
+
+                def _spy(cmd, *a, **kw):
+                    if isinstance(cmd, list) and cmd and cmd[0] == "git":
+                        captured.append((list(cmd), dict(kw.get("env") or {}), kw.get("timeout")))
+                    return real_run(cmd, *a, **kw)
+
+                with mock.patch.object(skillctl.subprocess, "run", side_effect=_spy):
+                    self.assertEqual(skillctl.main(["--root", str(lib), "update", "--all"]), 0)
+
+                clone_calls = [entry for entry in captured if "clone" in entry[0]]
+                self.assertEqual(len(clone_calls), 1)
+                c_cmd, c_env, c_timeout = clone_calls[0]
+                self.assertIn("--no-recurse-submodules", c_cmd)
+                self.assertIn("core.hooksPath=/dev/null", c_cmd)
+                self.assertIn("core.fsmonitor=false", c_cmd)
+                self.assertIn("--", c_cmd)
+                self.assertEqual(c_env.get("GIT_TERMINAL_PROMPT"), "0")
+                self.assertEqual(c_env.get("GIT_LFS_SKIP_SMUDGE"), "1")
+                self.assertIsNotNone(c_timeout)
+
             installed_txt = (lib / "my-git-skill" / "SKILL.md").read_text(encoding="utf-8")
             self.assertIn("# v2 updated", installed_txt)
             lock = json.loads((lib / "skills.lock.json").read_text(encoding="utf-8"))
@@ -198,7 +223,7 @@ class SkillCtlUnitTests(unittest.TestCase):
 
     def test_broken_symlinks_and_corrupt_skill_diagnostics(self) -> None:
         import io
-        from contextlib import redirect_stdout, redirect_stderr
+        from contextlib import redirect_stderr, redirect_stdout, redirect_stderr
 
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "SkillLibrary"
@@ -1485,6 +1510,8 @@ class SkillCtlUnitTests(unittest.TestCase):
             state_dir = base / "state"
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
             os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            old_local_git = os.environ.get("SKILLCTL_ALLOW_LOCAL_GIT_REPOS")
+            os.environ["SKILLCTL_ALLOW_LOCAL_GIT_REPOS"] = "1"
             try:
                 # Repo 1: single skill at repo root (remains unchanged)
                 steady_repo = base / "steady-repo"
@@ -1671,6 +1698,10 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
                 else:
                     os.environ["SKILLCTL_STATE_DIR"] = old_state
+                if old_local_git is None:
+                    os.environ.pop("SKILLCTL_ALLOW_LOCAL_GIT_REPOS", None)
+                else:
+                    os.environ["SKILLCTL_ALLOW_LOCAL_GIT_REPOS"] = old_local_git
 
     def test_check_updates_missing_old_commit_local_conflict_and_bounded_diff(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1678,6 +1709,8 @@ class SkillCtlUnitTests(unittest.TestCase):
             state_dir = base / "state"
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
             os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            old_local_git = os.environ.get("SKILLCTL_ALLOW_LOCAL_GIT_REPOS")
+            os.environ["SKILLCTL_ALLOW_LOCAL_GIT_REPOS"] = "1"
             try:
                 repo = base / "upstream-repo"
                 repo.mkdir()
@@ -1796,6 +1829,10 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
                 else:
                     os.environ["SKILLCTL_STATE_DIR"] = old_state
+                if old_local_git is None:
+                    os.environ.pop("SKILLCTL_ALLOW_LOCAL_GIT_REPOS", None)
+                else:
+                    os.environ["SKILLCTL_ALLOW_LOCAL_GIT_REPOS"] = old_local_git
 
     def test_check_updates_safe_git_flags_symref_and_empty_lock(self) -> None:
         from unittest import mock
@@ -1805,6 +1842,8 @@ class SkillCtlUnitTests(unittest.TestCase):
             state_dir = base / "state"
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
             os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            old_local_git = os.environ.get("SKILLCTL_ALLOW_LOCAL_GIT_REPOS")
+            os.environ["SKILLCTL_ALLOW_LOCAL_GIT_REPOS"] = "1"
             try:
                 # 1. Library with zero GitHub-tracked skills succeeds cleanly
                 empty_lib = base / "EmptyLib"
@@ -1883,11 +1922,208 @@ class SkillCtlUnitTests(unittest.TestCase):
                 self.assertEqual(len(clone_cmds), 1)
                 self.assertIn("--no-recurse-submodules", clone_cmds[0])
                 self.assertIn("--no-checkout", clone_cmds[0])
+                self.assertIn("--", clone_cmds[0])
+                ls_cmds = [c for c in captured_cmds if "ls-remote" in c]
+                self.assertGreaterEqual(len(ls_cmds), 1)
+                for lc in ls_cmds:
+                    self.assertIn("--", lc)
             finally:
                 if old_state is None:
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
                 else:
                     os.environ["SKILLCTL_STATE_DIR"] = old_state
+                if old_local_git is None:
+                    os.environ.pop("SKILLCTL_ALLOW_LOCAL_GIT_REPOS", None)
+                else:
+                    os.environ["SKILLCTL_ALLOW_LOCAL_GIT_REPOS"] = old_local_git
+
+    def test_rejects_malicious_repo_url_in_check_updates_and_update(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "SkillLibrary"
+            lib.mkdir()
+            write_skill(lib / "target-skill", "target-skill", "Target skill", "# Body\n")
+
+            local_repo = base / "local-repo"
+            local_repo.mkdir()
+            subprocess.run(["git", "-C", str(local_repo), "init", "-b", "main"], check=True, capture_output=True)
+
+            bad_urls = [
+                "ext::sh -c touch /tmp/pwned",
+                "--upload-pack=touch /tmp/pwned",
+                "--config=core.sshCommand=id",
+                "http://github.com/example/repo.git",
+                "ssh://git@github.com/example/repo.git",
+                "file:///etc/passwd",
+                "git::https://github.com/example/repo.git",
+                "git@github.com:example/repo.git",
+                "https://github.com/example/repo.git extra",
+                "https://github.com/example/repo\n.git",
+                "https://user:pass@github.com/example/repo.git",
+                str(local_repo),  # Local paths must be rejected by default without explicit opt-in
+            ]
+
+            with mock.patch.dict(os.environ, {"SKILLCTL_STATE_DIR": str(state_dir)}, clear=False):
+                os.environ.pop("SKILLCTL_ALLOW_LOCAL_GIT_REPOS", None)
+                # Valid https:// URL passes validation
+                ok_url, ok_err = skillctl.validate_git_repo_url("https://github.com/example/repo.git")
+                self.assertIsNone(ok_err)
+                self.assertEqual(ok_url, "https://github.com/example/repo.git")
+
+                for bad_url in bad_urls:
+                    with self.subTest(repo_url=bad_url):
+                        v_url, v_err = skillctl.validate_git_repo_url(bad_url)
+                        self.assertIsNone(v_url)
+                        self.assertIsNotNone(v_err)
+
+                        skillctl.sync_metadata_files(
+                            lib,
+                            overrides={
+                                "target-skill": {
+                                    "source_type": "github",
+                                    "source": "example/repo",
+                                    "repo_url": bad_url,
+                                    "branch": "main",
+                                    "commit_sha": "a" * 40,
+                                }
+                            },
+                            take_backup=False,
+                        )
+
+                        with mock.patch.object(skillctl.subprocess, "run") as spy_run:
+                            out_chk = io.StringIO()
+                            with redirect_stdout(out_chk):
+                                rc_chk = skillctl.main(["--root", str(lib), "check-updates", "--json"])
+                            self.assertEqual(rc_chk, 1)
+                            rep_chk = json.loads(out_chk.getvalue())
+                            self.assertEqual(rep_chk["status"], "error")
+                            self.assertEqual(rep_chk["error_count"], 1)
+                            self.assertEqual(spy_run.call_count, 0)
+
+                            err_upd = io.StringIO()
+                            with redirect_stderr(err_upd):
+                                rc_upd = skillctl.main(["--root", str(lib), "update", "target-skill"])
+                            self.assertEqual(rc_upd, 1)
+                            self.assertIn("unsafe repo_url", err_upd.getvalue())
+                            self.assertEqual(spy_run.call_count, 0)
+
+    def test_cmd_remove_refuses_library_root(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "SkillLibrary"
+            lib.mkdir()
+            # Place SKILL.md directly at library root (rel_dir == ".") plus a sibling skill
+            write_skill(lib, "root-skill", "Dangerous root skill", "# Root\n")
+            write_skill(lib / "safe-skill", "safe-skill", "Safe skill", "# Safe\n")
+
+            with mock.patch.dict(os.environ, {"SKILLCTL_STATE_DIR": str(state_dir)}, clear=False):
+                err_buf = io.StringIO()
+                with redirect_stderr(err_buf):
+                    rc = skillctl.main(["--root", str(lib), "remove", "root-skill"])
+                self.assertEqual(rc, 1)
+                self.assertIn("refusing to remove library root", err_buf.getvalue())
+                self.assertTrue(lib.is_dir())
+                self.assertTrue((lib / "safe-skill" / "SKILL.md").is_file())
+
+                # Even matching by "." directly must be rejected
+                err_dot = io.StringIO()
+                with redirect_stderr(err_dot):
+                    rc_dot = skillctl.main(["--root", str(lib), "remove", "."])
+                self.assertEqual(rc_dot, 1)
+                self.assertTrue(lib.is_dir())
+
+    def test_backup_snapshot_and_restore_security_and_dry_run(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "SkillLibrary"
+            lib.mkdir()
+            write_skill(lib / "alpha", "alpha", "Alpha v1", "# Alpha v1\n")
+
+            outside = base / "outside-secret.txt"
+            outside.write_text("TOP SECRET", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"SKILLCTL_STATE_DIR": str(state_dir)}, clear=False):
+                skillctl.sync_metadata_files(lib, take_backup=False)
+
+                # 1. create_backup_snapshot rejects traversal, '.', absolute paths, and escaping symlinks
+                for bad_rel in ["../outside-secret.txt", "alpha/../../outside-secret.txt", ".", "/etc/passwd", "a\\b"]:
+                    with self.assertRaises(ValueError):
+                        skillctl.create_backup_snapshot(lib, "bad", rel_paths=[bad_rel])
+
+                # Escaping symlink inside skill directory must be rejected
+                bad_skill = lib / "sym-escape"
+                write_skill(bad_skill, "sym-escape", "Escape", "# Escape\n")
+                os.symlink(outside, bad_skill / "leak.txt")
+                with self.assertRaises(ValueError):
+                    skillctl.create_backup_snapshot(lib, "bad-sym", rel_paths=["sym-escape"])
+                shutil.rmtree(bad_skill)
+
+                # 2. Valid snapshot -> mutate skill -> backups restore --dry-run (no mutation, no new backup)
+                snap = skillctl.create_backup_snapshot(lib, "before-edit", rel_paths=["alpha"])
+                broot = skillctl.state_backup_root(lib)
+                snaps_before_dry = sorted(p.name for p in broot.iterdir() if p.is_dir())
+
+                write_skill(lib / "alpha", "alpha", "Alpha v2", "# Alpha v2 MODIFIED\n")
+
+                out_dry = io.StringIO()
+                with redirect_stdout(out_dry):
+                    rc_dry = skillctl.main(["--root", str(lib), "backups", "restore", snap.name, "--dry-run"])
+                self.assertEqual(rc_dry, 0)
+                self.assertIn("[dry-run] would restore snapshot:", out_dry.getvalue())
+                self.assertIn("[dry-run] would restore dir: alpha", out_dry.getvalue())
+                self.assertIn("Alpha v2 MODIFIED", (lib / "alpha" / "SKILL.md").read_text(encoding="utf-8"))
+                snaps_after_dry = sorted(p.name for p in broot.iterdir() if p.is_dir())
+                self.assertEqual(snaps_before_dry, snaps_after_dry)
+
+                # 3. backups restore rejects malicious snapshot names with '..' or path separators
+                for bad_snap in ["../escape", "sub/snap", "..", ".hidden"]:
+                    err_s = io.StringIO()
+                    with redirect_stderr(err_s):
+                        rc_bad_snap = skillctl.main(["--root", str(lib), "backups", "restore", bad_snap])
+                    self.assertEqual(rc_bad_snap, 1)
+
+                # 4. backups restore rejects manifest with '../' or '.' item paths (fail closed)
+                for bad_item_path in ["../outside-secret.txt", "."]:
+                    evil_snap = broot / f"20260101T000000Z-evil-{abs(hash(bad_item_path)) % 10000}"
+                    (evil_snap / "files").mkdir(parents=True, exist_ok=True)
+                    (evil_snap / "manifest.json").write_text(
+                        json.dumps(
+                            {
+                                "snapshot_id": evil_snap.name,
+                                "operation": "evil",
+                                "library_root": str(lib),
+                                "created_at": "2026-01-01T00:00:00Z",
+                                "items": [{"path": bad_item_path, "kind": "file"}],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    err_m = io.StringIO()
+                    with redirect_stderr(err_m):
+                        rc_bad_m = skillctl.main(["--root", str(lib), "backups", "restore", evil_snap.name])
+                    self.assertEqual(rc_bad_m, 1)
+                    self.assertIn("refusing restore", err_m.getvalue())
+                    self.assertEqual(outside.read_text(encoding="utf-8"), "TOP SECRET")
+                    shutil.rmtree(evil_snap)
+
+                # 5. Actual restore takes a pre-restore backup first and restores Alpha v1
+                out_res = io.StringIO()
+                with redirect_stdout(out_res):
+                    rc_res = skillctl.main(["--root", str(lib), "backups", "restore", snap.name])
+                self.assertEqual(rc_res, 0)
+                self.assertIn("pre-restore backup:", out_res.getvalue())
+                self.assertIn("# Alpha v1", (lib / "alpha" / "SKILL.md").read_text(encoding="utf-8"))
+                snaps_after_res = sorted(p.name for p in broot.iterdir() if p.is_dir())
+                self.assertTrue(any("pre-restore" in name for name in snaps_after_res))
 
 
 if __name__ == "__main__":

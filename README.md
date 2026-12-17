@@ -1,7 +1,7 @@
 # SkillRouter
 
 [![CI](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml)
-[![Release: v0.6.0](https://img.shields.io/badge/Release-v0.6.0-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.6.0)
+[![Release: v0.6.1](https://img.shields.io/badge/Release-v0.6.1-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.6.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20tested%20%C2%B7%20Linux%20CI%20%C2%B7%20Windows%20prebuilt-informational.svg)](docs/GUIDE.md#platform-support)
 [![SkillRouter MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter/badges/score.svg)](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter)
@@ -84,7 +84,7 @@ Without SkillRouter (Native Discovery)        With SkillRouter (Progressive Disc
 - **Zero-Go verified install:** Static `CGO_ENABLED=0` binaries with mandatory SHA-256 checksum verification via [`install.sh`](install.sh).
 - **Sub-millisecond local retrieval:** BM25F scoring with Unicode/Arabic normalization, calibrated abstention on vague queries, multi-skill diversity reranking, and optional OpenAI-compatible [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search).
 - **Safe smart migration (`skillctl migrate`):** Always protects `.system` / built-in dirs, archives identical duplicates to verified `.tar.gz` before removing legacy copies, and never auto-deletes conflicts (`skip`, `keep-both`, or `ask`).
-- **Direct MCP installs & opt-in auto-ingest:** Install validated skills from GitHub or local folders via `install_skill` with instant reload, or enable the opt-in [`--auto-ingest` watcher](docs/GUIDE.md#optional-auto-ingest-watcher) with `.tar.gz` backups and strict symlink/bootstrap protection.
+- **Direct MCP installs & opt-in auto-ingest:** Install validated skills from GitHub or local folders via `install_skill` (`dry_run` defaults to `true` for safe preview; pass `dry_run: false` after explicit user confirmation) with instant reload, or enable the opt-in [`--auto-ingest` watcher](docs/GUIDE.md#optional-auto-ingest-watcher) with `.tar.gz` backups and strict symlink/bootstrap protection.
 - **Safe read-only update checks (`skillctl check-updates`):** Fast `git ls-remote` pre-check, subpath-scoped commit/file/`SKILL.md` diffs, local conflict detection, and human-approved atomic updates via `skillctl update`.
 - **Strict auditing & off-tree backups:** `skillctl doctor --strict` catches frontmatter errors, shadowed names, broken relative links, dangling symlinks, clutter, >25 MB assets, and metadata drift; pre-mutation snapshots are saved automatically under `~/.local/state/skillctl/`.
 

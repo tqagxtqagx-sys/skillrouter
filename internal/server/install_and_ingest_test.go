@@ -56,9 +56,17 @@ func writeTestSkill(t *testing.T, dir, name, desc, body string) {
 	}
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 func TestInstructionsAndToolRegistrationIncludeInstallSkill(t *testing.T) {
 	if !strings.Contains(Instructions, "install_skill") {
 		t.Fatalf("expected Instructions to mention install_skill, got: %s", Instructions)
+	}
+	if !strings.Contains(Instructions, "Arabic") || strings.Contains(Instructions, "specific English task intent") {
+		t.Fatalf("expected Instructions to support user's language (including Arabic) without English-only restriction, got: %s", Instructions)
+	}
+	if !strings.Contains(Instructions, "dry_run defaults to true") || !strings.Contains(Instructions, "dry_run=false") {
+		t.Fatalf("expected Instructions to document dry_run default true and explicit confirmation, got: %s", Instructions)
 	}
 	root := t.TempDir()
 	engine, err := NewEngine([]string{root}, 0, nil)
@@ -91,12 +99,68 @@ func TestInstructionsAndToolRegistrationIncludeInstallSkill(t *testing.T) {
 	for _, tool := range toolsRes.Tools {
 		if tool.Name == "install_skill" {
 			found = true
+			if !strings.Contains(tool.Description, "dry_run defaults to true") {
+				t.Fatalf("expected install_skill tool description to state dry_run defaults to true, got: %s", tool.Description)
+			}
 			break
 		}
 	}
 	if !found {
 		t.Fatalf("expected install_skill in MCP ListTools, got %d tools", len(toolsRes.Tools))
 	}
+
+	// Verify MCP wire CallTool with omitted dry_run defaults to dry_run=true (0 files modified).
+	cmdPrefix := testSkillctlCmd(t)
+	wireTmp := t.TempDir()
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(wireTmp, "state"))
+	wireLib := filepath.Join(wireTmp, "WireLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", wireLib)
+	wireEngine, err := NewEngine([]string{wireLib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireEngine.SetSkillctlCommand(cmdPrefix)
+	srcWire := filepath.Join(wireTmp, "incoming-wire", "wire-skill")
+	writeTestSkill(t, srcWire, "wire-skill", "Wire dry-run default test", "# Wire Body")
+
+	wireSrvT, wireCliT := mcp.NewInMemoryTransports()
+	wireCtx, wireCancel := context.WithCancel(context.Background())
+	defer wireCancel()
+	wireErrCh := make(chan error, 1)
+	go func() {
+		wireErrCh <- wireEngine.MCPServer().Run(wireCtx, wireSrvT)
+	}()
+	wireClient := mcp.NewClient(&mcp.Implementation{Name: "wire-client", Version: "0.0.1"}, nil)
+	wireSession, err := wireClient.Connect(wireCtx, wireCliT, nil)
+	if err != nil {
+		t.Fatalf("connect wire MCP client: %v", err)
+	}
+	defer func() { _ = wireSession.Close() }()
+
+	resDefault, err := wireSession.CallTool(wireCtx, &mcp.CallToolParams{
+		Name:      "install_skill",
+		Arguments: map[string]any{"source": srcWire},
+	})
+	if err != nil || resDefault.IsError {
+		t.Fatalf("wire install_skill omitted dry_run failed: err=%v res=%+v", err, resDefault)
+	}
+	if _, statErr := os.Stat(filepath.Join(wireLib, "wire-skill")); !os.IsNotExist(statErr) {
+		t.Fatal("wire install_skill with omitted dry_run must default to dry_run=true and write 0 files")
+	}
+
+	resApply, err := wireSession.CallTool(wireCtx, &mcp.CallToolParams{
+		Name:      "install_skill",
+		Arguments: map[string]any{"source": srcWire, "dry_run": false},
+	})
+	if err != nil || resApply.IsError {
+		t.Fatalf("wire install_skill explicit dry_run=false failed: err=%v res=%+v", err, resApply)
+	}
+	if _, statErr := os.Stat(filepath.Join(wireLib, "wire-skill", "SKILL.md")); statErr != nil {
+		t.Fatalf("wire install_skill with dry_run=false should install skill: %v", statErr)
+	}
+	wireCancel()
+	<-wireErrCh
+
 	cancel()
 	<-srvErr
 }
@@ -149,10 +213,24 @@ func TestInstallSkillSuccessDryRunConflictRenameAndReload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. dry_run=true previews without writing files or reloading.
+	// 1a. Omitting dry_run MUST default to dry_run=true (safe preview against prompt injection).
+	_, defaultDryOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
+		Source: srcV1,
+	})
+	if err != nil {
+		t.Fatalf("default dry_run install_skill failed: %v", err)
+	}
+	if !defaultDryOut.DryRun || defaultDryOut.Status != "dry-run" || len(defaultDryOut.Installed) != 1 || defaultDryOut.Reloaded {
+		t.Fatalf("expected omitted dry_run to default to dry-run, got: %+v", defaultDryOut)
+	}
+	if _, err := os.Stat(filepath.Join(lib, "deploy-helper")); !os.IsNotExist(err) {
+		t.Fatal("default dry_run must not write files to library")
+	}
+
+	// 1b. Explicit dry_run=true previews without writing files or reloading.
 	_, dryOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
 		Source: srcV1,
-		DryRun: true,
+		DryRun: boolPtr(true),
 	})
 	if err != nil {
 		t.Fatalf("dry_run install_skill failed: %v", err)
@@ -167,14 +245,15 @@ func TestInstallSkillSuccessDryRunConflictRenameAndReload(t *testing.T) {
 		t.Fatal("candidate skill script must never execute")
 	}
 
-	// 2. Real install succeeds, updates metadata, reloads index immediately, and passes doctor --strict.
+	// 2. Real install requires explicit dry_run=false, updates metadata, reloads index immediately, and passes doctor --strict.
 	_, okOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
 		Source: srcV1,
+		DryRun: boolPtr(false),
 	})
 	if err != nil {
 		t.Fatalf("install_skill failed: %v", err)
 	}
-	if okOut.Status != "ok" || !okOut.Reloaded || okOut.TotalSkills != 1 || len(okOut.Installed) != 1 {
+	if okOut.DryRun || okOut.Status != "ok" || !okOut.Reloaded || okOut.TotalSkills != 1 || len(okOut.Installed) != 1 {
 		t.Fatalf("unexpected install output: %+v", okOut)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -198,6 +277,7 @@ func TestInstallSkillSuccessDryRunConflictRenameAndReload(t *testing.T) {
 
 	_, skipOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
 		Source: srcV2,
+		DryRun: boolPtr(false),
 	})
 	if err != nil {
 		t.Fatalf("conflict skip failed: %v", err)
@@ -213,6 +293,7 @@ func TestInstallSkillSuccessDryRunConflictRenameAndReload(t *testing.T) {
 	// 4. Conflict with on_conflict="rename" saves disambiguated copy and keeps doctor --strict passing.
 	_, renameOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
 		Source:     srcV2,
+		DryRun:     boolPtr(false),
 		OnConflict: "rename",
 	})
 	if err != nil {
@@ -237,6 +318,7 @@ func TestInstallSkillSuccessDryRunConflictRenameAndReload(t *testing.T) {
 	_, customOut, err := engine.installSkill(context.Background(), nil, installSkillInput{
 		Source: srcCustom,
 		Name:   "my-custom-skill",
+		DryRun: boolPtr(false),
 	})
 	if err != nil {
 		t.Fatalf("custom name install failed: %v", err)

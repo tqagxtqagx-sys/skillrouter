@@ -169,17 +169,17 @@ Install a validated skill straight from GitHub or a local folder into your prima
     - GitHub shorthand: `owner/repo`, `owner/repo@skill`, or `owner/repo/subpath`
     - Existing non-symlink local directory containing `SKILL.md`
   - `name` (`string`, optional): Custom destination/frontmatter name (alphanumeric start; only letters, digits, `.`, `_`, `-`).
-  - `dry_run` (`boolean`, optional, default `false`): Validate and preview installation with 0 files modified.
+  - `dry_run` (`boolean`, optional, default `true`): Preview and validate installation with 0 files modified. To guard against prompt injection, pass `dry_run: false` explicitly only after user confirmation to write files and reload the index.
   - `on_conflict` (`string`, optional, default `"skip"`): `"skip"` (preserve existing skill without overwriting) or `"rename"` (install alongside under a disambiguated name).
 - **Response fields:** `status`, `dry_run`, `on_conflict`, `library_root`, `installed`, `skipped`, `reloaded`, `total_skills`, `message`.
-- **Limits & safety:** 2-minute execution timeout; rejects non-HTTPS URLs, SSH (`git@`), `ext::`, path traversal (`..`), symlinked `SKILL.md`, and symlinks escaping the skill directory.
+- **Limits & safety:** 2-minute execution timeout; `dry_run` defaults to `true` (safe preview first); rejects non-HTTPS URLs, SSH (`git@`), `ext::`, path traversal (`..`), symlinked `SKILL.md`, and symlinks escaping the skill directory.
 
 ```json
-// Preview first (0 files modified)
-{ "source": "https://github.com/example-org/agent-skills/tree/main/examples/api-design", "dry_run": true }
+// Preview first (default: dry_run=true, 0 files modified)
+{ "source": "https://github.com/example-org/agent-skills/tree/main/examples/api-design" }
 
-// Install with conflict protection
-{ "source": "https://github.com/example-org/agent-skills/tree/main/examples/api-design", "on_conflict": "skip" }
+// Apply after explicit user confirmation with conflict protection
+{ "source": "https://github.com/example-org/agent-skills/tree/main/examples/api-design", "dry_run": false, "on_conflict": "skip" }
 ```
 
 ### 5. `health`
@@ -387,12 +387,13 @@ Pin a legitimate >25 MB asset by size and SHA-256 in `skills.lock.json` so `doct
 skillctl approve-file my-skill/assets/reference-model.bin --reason "Approved offline reference asset"
 ```
 
-#### `skillctl backups list` / `skillctl backups restore [snapshot|latest]`
+#### `skillctl backups list` / `skillctl backups restore [snapshot|latest] [--dry-run]`
 
-Inspect or roll back automatic off-tree pre-mutation snapshots stored in `$SKILLCTL_STATE_DIR/backups/` (up to 20 snapshots retained per library):
+Inspect or roll back automatic off-tree pre-mutation snapshots stored in `$SKILLCTL_STATE_DIR/backups/` (up to 20 snapshots retained per library). Restore validates snapshot names and relative paths strictly, supports `--dry-run` preview, and automatically captures a `pre-restore` snapshot before modifying any files:
 
 ```bash
 skillctl backups list
+skillctl backups restore latest --dry-run
 skillctl backups restore latest
 skillctl backups restore 20260410T120000Z-update-12345
 ```
@@ -568,9 +569,10 @@ SkillRouter is designed around **fail-closed defaults** and **zero blind deletio
    - Every `read_resource` call resolves and verifies canonical containment inside the skill's directory.
    - `SKILL.md` symlinks are rejected during catalogue loading and installation; symlinks escaping a candidate skill directory are blocked during `install_skill`.
    - `SKILL.md` reads are capped at **1 MiB** (`--max-file-bytes`), streamed text resources at **8 MiB**, and MCP resource responses at **400 lines / 32 KiB**.
-3. **Hardened Git handling:**
-   - `install_skill` accepts only `https://github.com/...` URLs (no credentials, query strings, fragments, `git@`, `ext::`, or `..`) or validated local directories.
-   - `skillctl check-updates` enforces `--no-checkout`, `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `submodule.recurse=false`, `GIT_TERMINAL_PROMPT=0`, and `GIT_LFS_SKIP_SMUDGE=1`.
+3. **Hardened Git handling & prompt-injection safeguards:**
+   - `install_skill` defaults to `dry_run: true` (requiring explicit `dry_run: false` after user confirmation) and accepts only `https://github.com/...` URLs (no credentials, query strings, fragments, `git@`, `ext::`, or `..`) or validated local directories.
+   - `skillctl check-updates` and `skillctl update` validate `repo_url` from `skills.lock.json` strictly (`https://` only for remote URLs; rejects leading `-`, whitespace/control chars, `ext::`, `git::`, `ssh://`, `http://`, `file://`), always pass `--` before the URL, and enforce `--no-recurse-submodules`, `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `submodule.recurse=false`, `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1`, and execution timeouts (`check-updates` also uses `--no-checkout`).
+   - `skillctl remove` refuses to delete the library root (`.` or any path equal to/outside `root.resolve()`), and `create_backup_snapshot` / `skillctl backups restore` reject unsafe snapshot names, path traversal (`..`), root paths (`.`), and escaping symlinks.
 4. **Verified downloads (`install.sh`):** Mandatory SHA-256 verification against `checksums.txt` fails closed immediately on mismatch or missing entries (never falls back silently on tampering).
 5. **Atomic mutations & off-tree safety nets:**
    - Metadata and config writes use same-directory `mkstemp` + `fsync` + `os.replace`.

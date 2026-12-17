@@ -12,10 +12,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/mhingston/skillrouter/internal/embed"
-	"github.com/mhingston/skillrouter/internal/search"
-	"github.com/mhingston/skillrouter/internal/server"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/embed"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/search"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/server"
 )
 
 type dirsFlag []string

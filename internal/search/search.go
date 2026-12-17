@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/mhingston/skillrouter/internal/catalog"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
 )
 
 type Candidate struct {

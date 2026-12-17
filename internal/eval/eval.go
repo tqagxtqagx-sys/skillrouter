@@ -9,7 +9,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/mhingston/skillrouter/internal/search"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/search"
 )
 
 type Case struct {

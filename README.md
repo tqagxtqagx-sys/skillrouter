@@ -4,6 +4,7 @@
 [![Release: v0.6.0](https://img.shields.io/badge/Release-v0.6.0-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.6.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20tested%20%C2%B7%20Linux%20CI%20%C2%B7%20Windows%20prebuilt-informational.svg)](docs/GUIDE.md#platform-support)
+[![SkillRouter MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter/badges/score.svg)](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter)
 
 **Keep large Agent Skill libraries out of recurring prompt context. Retrieve only the skill and lines a task actually needs.**
 
@@ -217,6 +218,12 @@ Test immediately against the two bundled sample skills ([`examples/api-design`](
 ./install.sh
 "$HOME/.local/bin/skillrouter" --skills-dir ./examples
 ```
+
+### Glama MCP Directory
+
+SkillRouter is listed on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter), where you can browse its 6 MCP tools, inspect its quality and maintenance score, or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector) before installing:
+
+[![SkillRouter MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter/badges/card.svg)](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter)
 
 ---
 

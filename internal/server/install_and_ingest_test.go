@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log"
 	"os"
 	"os/exec"
@@ -68,6 +69,9 @@ func TestInstructionsAndToolRegistrationIncludeInstallSkill(t *testing.T) {
 	if !strings.Contains(Instructions, "dry_run defaults to true") || !strings.Contains(Instructions, "dry_run=false") {
 		t.Fatalf("expected Instructions to document dry_run default true and explicit confirmation, got: %s", Instructions)
 	}
+	if !strings.Contains(Instructions, "updates_check_due") || !strings.Contains(Instructions, "check_updates") {
+		t.Fatalf("expected Instructions to mention updates_check_due and check_updates, got: %s", Instructions)
+	}
 	root := t.TempDir()
 	engine, err := NewEngine([]string{root}, 0, nil)
 	if err != nil {
@@ -95,18 +99,27 @@ func TestInstructionsAndToolRegistrationIncludeInstallSkill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools failed: %v", err)
 	}
-	found := false
+	foundInstall := false
+	foundCheckUpdates := false
 	for _, tool := range toolsRes.Tools {
-		if tool.Name == "install_skill" {
-			found = true
+		switch tool.Name {
+		case "install_skill":
+			foundInstall = true
 			if !strings.Contains(tool.Description, "dry_run defaults to true") {
 				t.Fatalf("expected install_skill tool description to state dry_run defaults to true, got: %s", tool.Description)
 			}
-			break
+		case "check_updates":
+			foundCheckUpdates = true
+			if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint {
+				t.Fatalf("expected check_updates tool to declare ReadOnlyHint=true, got %+v", tool.Annotations)
+			}
 		}
 	}
-	if !found {
+	if !foundInstall {
 		t.Fatalf("expected install_skill in MCP ListTools, got %d tools", len(toolsRes.Tools))
+	}
+	if !foundCheckUpdates {
+		t.Fatalf("expected check_updates in MCP ListTools, got %d tools", len(toolsRes.Tools))
 	}
 
 	// Verify MCP wire CallTool with omitted dry_run defaults to dry_run=true (0 files modified).
@@ -166,22 +179,42 @@ func TestInstructionsAndToolRegistrationIncludeInstallSkill(t *testing.T) {
 }
 
 func TestValidateInstallSourceAcceptsSafeGitHubSources(t *testing.T) {
-	valid := []string{
-		"https://github.com/example-org/agent-skills",
-		"https://github.com/example-org/agent-skills.git",
-		"https://github.com/example-org/agent-skills/tree/main",
-		"https://github.com/example-org/agent-skills/tree/main/skills/my-skill",
-		"example-org/agent-skills",
-		"example-org/agent-skills@my-skill",
-		"example-org/agent-skills/skills/my-skill",
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"https://github.com/example-org/agent-skills", "https://github.com/example-org/agent-skills"},
+		{"https://github.com/example-org/agent-skills.git", "https://github.com/example-org/agent-skills.git"},
+		{"https://github.com/example-org/agent-skills/tree/main", "https://github.com/example-org/agent-skills/tree/main"},
+		{"https://github.com/example-org/agent-skills/tree/main/skills/my-skill", "https://github.com/example-org/agent-skills/tree/main/skills/my-skill"},
+		{"https://github.com/example-org/agent-skills/blob/main/skills/my-skill/SKILL.md", "https://github.com/example-org/agent-skills/tree/main/skills/my-skill"},
+		{"https://github.com/example-org/agent-skills/blob/main/skills/my-skill/skill.md", "https://github.com/example-org/agent-skills/tree/main/skills/my-skill"},
+		{"https://github.com/example-org/agent-skills/blob/main/skills/my-skill", "https://github.com/example-org/agent-skills/tree/main/skills/my-skill"},
+		{"https://github.com/example-org/agent-skills/blob/main/SKILL.md", "https://github.com/example-org/agent-skills/tree/main"},
+		{"example-org/agent-skills", "example-org/agent-skills"},
+		{"example-org/agent-skills@my-skill", "example-org/agent-skills@my-skill"},
+		{"example-org/agent-skills/skills/my-skill", "example-org/agent-skills/skills/my-skill"},
 	}
-	for _, src := range valid {
-		norm, isLocal, err := validateInstallSource(src)
+	for _, tc := range valid {
+		norm, isLocal, err := validateInstallSource(tc.in)
 		if err != nil {
-			t.Fatalf("expected %q to be accepted, got err=%v", src, err)
+			t.Fatalf("expected %q to be accepted, got err=%v", tc.in, err)
 		}
-		if isLocal || norm != src {
-			t.Fatalf("unexpected validation result for %q: norm=%q isLocal=%v", src, norm, isLocal)
+		if isLocal || norm != tc.want {
+			t.Fatalf("unexpected validation result for %q: norm=%q want=%q isLocal=%v", tc.in, norm, tc.want, isLocal)
+		}
+	}
+
+	rejected := []string{
+		"https://github.com/org/repo/blob/main/skills/../secret/SKILL.md",
+		"https://github.com/org/repo/blob/main/%2e%2e/secret/SKILL.md",
+		"http://github.com/org/repo/blob/main/skills/my-skill/SKILL.md",
+		"https://evil.example/org/repo/blob/main/skills/my-skill/SKILL.md",
+		"https://github.com/org/repo/blob/",
+	}
+	for _, bad := range rejected {
+		if norm, _, err := validateInstallSource(bad); err == nil {
+			t.Fatalf("expected %q to be rejected, got norm=%q", bad, norm)
 		}
 	}
 }
@@ -561,6 +594,10 @@ func TestDefaultAutoIngestDirsIncludesStandardAgentFolders(t *testing.T) {
 		".cursor/skills",
 		".gemini/skills",
 		".gemini/antigravity/skills",
+		".config/opencode/skills",
+		".copilot/skills",
+		".pi/agent/skills",
+		".windsurf/skills",
 	}
 	if len(dirs) != len(wantRel) {
 		t.Fatalf("expected %d default auto-ingest dirs, got %d (%v)", len(wantRel), len(dirs), dirs)
@@ -592,8 +629,19 @@ func TestAutoIngestIngestsFromDefaultAgentsSkillsDir(t *testing.T) {
 	engine.SetSkillctlCommand(cmdPrefix)
 
 	fakeHome := filepath.Join(tmp, "home")
-	agentsSkillsDir := filepath.Join(fakeHome, ".agents", "skills")
-	writeTestSkill(t, filepath.Join(agentsSkillsDir, "npx-installed-skill"), "npx-installed-skill", "Installed via .agents/skills", "# Agents Skills Body")
+	sampleDirs := map[string]string{
+		".agents/skills":          "npx-installed-skill",
+		".config/opencode/skills": "opencode-skill",
+		".copilot/skills":         "copilot-skill",
+		".pi/agent/skills":        "pi-agent-skill",
+		".windsurf/skills":        "windsurf-skill",
+	}
+	for rel, name := range sampleDirs {
+		writeTestSkill(t, filepath.Join(fakeHome, filepath.FromSlash(rel), name), name, "Installed via "+rel, "# Body "+name)
+	}
+	// Protected .system and find-skills inside newly added dirs must stay untouched.
+	writeTestSkill(t, filepath.Join(fakeHome, ".windsurf", "skills", ".system", "windsurf-sys"), "windsurf-sys", "System", "# Sys")
+	writeTestSkill(t, filepath.Join(fakeHome, ".copilot", "skills", "find-skills"), "find-skills", "Bootstrap", "# Find")
 
 	var logBuf bytes.Buffer
 	ingestor := engine.NewAutoIngestor(AutoIngestConfig{
@@ -606,15 +654,179 @@ func TestAutoIngestIngestsFromDefaultAgentsSkillsDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunOnce failed: %v", err)
 	}
-	if !res.Reloaded || len(res.Copied) != 1 || res.Copied[0] != "npx-installed-skill" {
-		t.Fatalf("expected npx-installed-skill to be ingested from .agents/skills, got %+v\nlogs:\n%s", res, logBuf.String())
+	if !res.Reloaded || len(res.Copied) != len(sampleDirs) {
+		t.Fatalf("expected %d skills ingested from default dirs, got %+v\nlogs:\n%s", len(sampleDirs), res, logBuf.String())
 	}
-	if _, err := os.Stat(filepath.Join(agentsSkillsDir, "npx-installed-skill")); !os.IsNotExist(err) {
-		t.Fatal("expected migrated skill to be pruned from .agents/skills after safety backup")
+	for rel, name := range sampleDirs {
+		if _, err := os.Stat(filepath.Join(fakeHome, filepath.FromSlash(rel), name)); !os.IsNotExist(err) {
+			t.Fatalf("expected migrated skill %s to be pruned from %s after safety backup", name, rel)
+		}
+		readOut, rerr := func() (readSkillOutput, error) {
+			_, o, e := engine.readSkill(context.Background(), nil, readSkillInput{Name: name})
+			return o, e
+		}()
+		if rerr != nil || !strings.Contains(readOut.Instructions, "Body "+name) {
+			t.Fatalf("expected ingested skill %s readable immediately, got %+v err=%v", name, readOut, rerr)
+		}
 	}
-	_, readOut, err := engine.readSkill(context.Background(), nil, readSkillInput{Name: "npx-installed-skill"})
-	if err != nil || !strings.Contains(readOut.Instructions, "Agents Skills Body") {
-		t.Fatalf("expected ingested .agents/skills skill to be readable immediately, got %+v err=%v", readOut, err)
+	if _, err := os.Stat(filepath.Join(fakeHome, ".windsurf", "skills", ".system", "windsurf-sys", "SKILL.md")); err != nil {
+		t.Fatal(".system skill in .windsurf/skills must remain untouched")
+	}
+	if _, err := os.Stat(filepath.Join(fakeHome, ".copilot", "skills", "find-skills", "SKILL.md")); err != nil {
+		t.Fatal("find-skills in .copilot/skills must remain untouched")
 	}
 	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-C", dir}, args...)
+	cmd := exec.Command("git", full...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestMCPCheckUpdatesAndHealthUpdateCheckDue(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	t.Setenv("SKILLCTL_STATE_DIR", stateDir)
+	t.Setenv("SKILLCTL_ALLOW_LOCAL_GIT_REPOS", "1")
+
+	// Prepare a local git upstream repo with v1 and v2 commits.
+	upstream := filepath.Join(tmp, "upstream-repo")
+	if err := os.MkdirAll(upstream, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, upstream, "init", "-b", "main")
+	runGit(t, upstream, "config", "user.name", "tester")
+	runGit(t, upstream, "config", "user.email", "tester@example.com")
+	writeTestSkill(t, upstream, "tracked-skill", "Tracked v1", "# Tracked v1\nline one")
+	runGit(t, upstream, "add", "-A")
+	runGit(t, upstream, "commit", "-m", "initial tracked skill")
+	sha1 := runGit(t, upstream, "rev-parse", "HEAD")
+
+	lib := filepath.Join(tmp, "CentralLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", lib)
+	writeTestSkill(t, filepath.Join(lib, "tracked-skill"), "tracked-skill", "Tracked v1", "# Tracked v1\nline one")
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "sync-all")
+
+	// Record tracked-skill in skills.lock.json pointing to upstream at sha1.
+	lockPath := filepath.Join(lib, "skills.lock.json")
+	lockRaw, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockDoc map[string]any
+	if err := json.Unmarshal(lockRaw, &lockDoc); err != nil {
+		t.Fatal(err)
+	}
+	skillsMap := lockDoc["skills"].(map[string]any)
+	entry := skillsMap["tracked-skill"].(map[string]any)
+	entry["source_type"] = "github"
+	entry["repo_url"] = upstream
+	entry["branch"] = "main"
+	entry["commit_sha"] = sha1
+	updatedLock, err := json.MarshalIndent(lockDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, append(updatedLock, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Commit an upstream v2 update.
+	writeTestSkill(t, upstream, "tracked-skill", "Tracked v2", "# Tracked v2\nline one\nadded line two")
+	runGit(t, upstream, "add", "-A")
+	runGit(t, upstream, "commit", "-m", "docs: add line two")
+	sha2 := runGit(t, upstream, "rev-parse", "HEAD")
+
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+	baseNow := time.Now().UTC()
+	engine.nowFunc = func() time.Time { return baseNow }
+
+	// 1. Before any check-updates run, health() reports updates_check_due=true and empty last_update_check_at.
+	_, hBefore, err := engine.health(context.Background(), nil, struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hBefore.Status != "ok" || !hBefore.UpdatesCheckDue || hBefore.LastUpdateCheckAt != "" {
+		t.Fatalf("expected updates_check_due=true and empty last_update_check_at before check, got %+v", hBefore)
+	}
+
+	// 2. Call check_updates via engine (and verify read-only & structured report).
+	_, chkOut, err := engine.checkUpdates(context.Background(), nil, checkUpdatesInput{Names: []string{"tracked-skill"}})
+	if err != nil {
+		t.Fatalf("checkUpdates failed: %v", err)
+	}
+	if chkOut.Status != "ok" || !chkOut.ReadOnly || chkOut.UpdatesAvailable != 1 || len(chkOut.Updates) != 1 {
+		t.Fatalf("unexpected check_updates output: %+v", chkOut)
+	}
+	u := chkOut.Updates[0]
+	if u.Name != "tracked-skill" || u.OldSHA != sha1 || u.LatestSHA != sha2 || len(u.Commits) != 1 || !u.SkillMDChanged || !strings.Contains(u.SkillMDDiffSnippet, "+added line two") {
+		t.Fatalf("unexpected update entry: %+v", u)
+	}
+	// Library SKILL.md must remain untouched (read-only).
+	localSkillMD, err := os.ReadFile(filepath.Join(lib, "tracked-skill", "SKILL.md"))
+	if err != nil || !strings.Contains(string(localSkillMD), "# Tracked v1") {
+		t.Fatalf("check_updates modified local SKILL.md: %q err=%v", string(localSkillMD), err)
+	}
+
+	// 3. Immediately after check_updates, health() reports last_update_check_at and updates_check_due=false.
+	_, hAfter, err := engine.health(context.Background(), nil, struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hAfter.UpdatesCheckDue || hAfter.LastUpdateCheckAt == "" {
+		t.Fatalf("expected updates_check_due=false and non-empty last_update_check_at after check, got %+v", hAfter)
+	}
+
+	// 4. Advance clock by 8 days -> health() reports updates_check_due=true again.
+	engine.nowFunc = func() time.Time { return baseNow.Add(8 * 24 * time.Hour) }
+	_, hDue, err := engine.health(context.Background(), nil, struct{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hDue.UpdatesCheckDue || hDue.LastUpdateCheckAt != hAfter.LastUpdateCheckAt {
+		t.Fatalf("expected updates_check_due=true after 8 days, got %+v", hDue)
+	}
+
+	// 5. Reject unsafe names passed to check_updates.
+	for _, bad := range []string{"--all", "../escape", "foo/bar", ""} {
+		if _, _, err := engine.checkUpdates(context.Background(), nil, checkUpdatesInput{Names: []string{bad}}); err == nil {
+			t.Fatalf("expected check_updates to reject unsafe name %q", bad)
+		}
+	}
+
+	// 6. Verify check_updates works over in-memory MCP wire protocol.
+	srvT, cliT := mcp.NewInMemoryTransports()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- engine.MCPServer().Run(ctx, srvT)
+	}()
+	client := mcp.NewClient(&mcp.Implementation{Name: "chk-client", Version: "0.0.1"}, nil)
+	session, err := client.Connect(ctx, cliT, nil)
+	if err != nil {
+		t.Fatalf("connect MCP client: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	wireRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "check_updates",
+		Arguments: map[string]any{},
+	})
+	if err != nil || wireRes.IsError {
+		t.Fatalf("wire check_updates failed: err=%v res=%+v", err, wireRes)
+	}
+	cancel()
+	<-errCh
 }

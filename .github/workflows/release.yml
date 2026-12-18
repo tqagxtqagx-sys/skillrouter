@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional existing tag to publish (e.g. v0.6.1); leave empty to build artifacts only'
+        description: 'Optional existing tag to publish (e.g. v0.7.0); leave empty to build artifacts only'
         required: false
         type: string
 
@@ -59,7 +59,7 @@ jobs:
 
           VERSION="${TAG#v}"
           if [ -z "${VERSION}" ]; then
-            VERSION="0.6.1-dev"
+            VERSION="0.7.0-dev"
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"

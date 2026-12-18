@@ -11,7 +11,9 @@ import hashlib
 import io
 import json
 import os
+import plistlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -21,7 +23,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 try:
     import tomllib
@@ -52,6 +54,10 @@ CHECK_UPDATES_MAX_FILES = 50
 CHECK_UPDATES_MAX_DIFF_LINES = 40
 CHECK_UPDATES_MAX_DIFF_CHARS = 2500
 CHECK_UPDATES_RECENT_COMMITS_FALLBACK = 5
+UPDATE_CHECK_DUE_DAYS = 7
+UPDATE_CHECK_STATE_FILENAME = "update_check_state.json"
+WEEKLY_UPDATES_REPORT_FILENAME = "weekly-updates-report.json"
+LAUNCHD_UPDATES_LABEL = "com.skillrouter.skillctl.weekly-updates"
 
 ROUTING_FENCE_BEGIN = "<!-- BEGIN AUTO-SYNCED:SKILLCTL-ROUTING -->"
 ROUTING_FENCE_END = "<!-- END AUTO-SYNCED:SKILLCTL-ROUTING -->"
@@ -146,10 +152,130 @@ def atomic_write_text(target: Path, content: str) -> None:
         raise
 
 
-def state_backup_root(library_root: Path) -> Path:
-    base = Path(
+def skillctl_state_dir() -> Path:
+    return Path(
         os.environ.get("SKILLCTL_STATE_DIR", str(Path.home() / ".local" / "state" / "skillctl"))
     ).expanduser()
+
+
+def update_check_state_path() -> Path:
+    return skillctl_state_dir() / UPDATE_CHECK_STATE_FILENAME
+
+
+def weekly_updates_report_path() -> Path:
+    return skillctl_state_dir() / WEEKLY_UPDATES_REPORT_FILENAME
+
+
+def load_update_check_state() -> dict[str, Any]:
+    path = update_check_state_path()
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def record_update_check_state(library_root: Path, report: dict[str, Any]) -> None:
+    """Persist the last check-updates timestamp off-tree in $SKILLCTL_STATE_DIR/update_check_state.json."""
+    base = skillctl_state_dir()
+    state_path = base / UPDATE_CHECK_STATE_FILENAME
+    lib_key = str(library_root.expanduser().resolve())
+    checked_at = str(report.get("checked_at") or utc_now_iso())
+
+    existing = load_update_check_state()
+    raw_by_lib = existing.get("by_library")
+    by_library: dict[str, Any] = dict(raw_by_lib) if isinstance(raw_by_lib, dict) else {}
+    entry = {
+        "last_update_check_at": checked_at,
+        "status": str(report.get("status", "ok")),
+        "checked_skills": int(report.get("checked_skills", 0)),
+        "updates_available": int(report.get("updates_available", 0)),
+        "local_conflicts_count": int(report.get("local_conflicts_count", 0)),
+        "error_count": int(report.get("error_count", 0)),
+    }
+    by_library[lib_key] = entry
+    payload = {
+        "schema_version": 1,
+        "last_update_check_at": checked_at,
+        "library_root": lib_key,
+        "status": entry["status"],
+        "checked_skills": entry["checked_skills"],
+        "updates_available": entry["updates_available"],
+        "local_conflicts_count": entry["local_conflicts_count"],
+        "error_count": entry["error_count"],
+        "by_library": by_library,
+    }
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+        atomic_write_text(state_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    except OSError:
+        # Read-only or restricted state directory must never fail a read-only update check.
+        pass
+
+
+def get_library_update_check_status(
+    library_root: Path,
+    *,
+    now: dt.datetime | None = None,
+) -> tuple[str | None, bool]:
+    """Return (last_update_check_at, updates_check_due) for library_root."""
+    state = load_update_check_state()
+    if not state:
+        return None, True
+
+    resolved_root = str(library_root.expanduser().resolve())
+    last_at: str | None = None
+    by_lib = state.get("by_library")
+    if isinstance(by_lib, dict) and by_lib:
+        entry = by_lib.get(resolved_root)
+        if not isinstance(entry, dict):
+            for k, v in by_lib.items():
+                if not isinstance(v, dict):
+                    continue
+                try:
+                    if str(Path(k).expanduser().resolve()) == resolved_root:
+                        entry = v
+                        break
+                except OSError:
+                    continue
+        if isinstance(entry, dict) and isinstance(entry.get("last_update_check_at"), str):
+            last_at = entry["last_update_check_at"].strip() or None
+    else:
+        top_root = state.get("library_root")
+        root_matches = True
+        if isinstance(top_root, str) and top_root.strip():
+            try:
+                root_matches = str(Path(top_root).expanduser().resolve()) == resolved_root
+            except OSError:
+                root_matches = top_root.strip() == resolved_root
+        if root_matches and isinstance(state.get("last_update_check_at"), str):
+            last_at = state["last_update_check_at"].strip() or None
+
+    if not last_at:
+        return None, True
+
+    try:
+        parsed = dt.datetime.fromisoformat(last_at.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        return None, True
+
+    ref_now = now if now is not None else dt.datetime.now(dt.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
+    due = (ref_now - parsed) >= dt.timedelta(days=UPDATE_CHECK_DUE_DAYS)
+    return last_at, due
+
+
+def state_backup_root(library_root: Path) -> Path:
+    base = skillctl_state_dir()
     slug_hash = hashlib.sha256(str(library_root.resolve()).encode("utf-8")).hexdigest()[:8]
     slug = f"{library_root.name}-{slug_hash}"
     broot = base / "backups" / slug
@@ -1486,39 +1612,119 @@ def discover_skills(search_root: Path) -> list[tuple[str, Path]]:
     return sorted(found.items(), key=lambda item: item[0])
 
 
+_GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+
+
+def _is_safe_github_segment(segment: str) -> bool:
+    return bool(
+        segment
+        and segment not in {".", ".."}
+        and not segment.startswith("-")
+        and _GITHUB_SEGMENT_RE.fullmatch(segment)
+    )
+
+
+def _has_traversal_or_backslash(raw_path: str) -> bool:
+    if "\\" in raw_path:
+        return True
+    for seg in raw_path.split("/"):
+        if seg == "..":
+            return True
+    return False
+
+
 def parse_github_source(source: str) -> tuple[str, str | None, str | None, str | None]:
-    """Return (clone_url, branch, subpath, skill_hint) or raise ValueError."""
+    """Return (clone_url, branch, subpath, skill_hint) or raise ValueError.
+
+    Accepts only https://github.com URLs (repo root, /tree/<branch>[/<subpath>],
+    or /blob/<branch>[/<subpath>[/SKILL.md]]) and owner/repo[@skill] / owner/repo/subpath
+    shorthands. Rejects path traversal ('..') and non-https://github.com schemes.
+    """
     skill_hint = None
     src = source.strip()
+    if not src:
+        raise ValueError("Source must not be empty")
+    if src.startswith("-"):
+        raise ValueError(f"Unsupported source starting with '-': {source}")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in src):
+        raise ValueError(f"Source contains invalid whitespace or control characters: {source!r}")
 
-    if not src.startswith(("http://", "https://", "git@")) and "@" in src:
-        repo_part, skill_hint = src.split("@", 1)
-        src = repo_part
+    lower = src.lower()
+    if "::" in lower or lower.startswith(("ext:", "ssh://", "http://", "file://", "git://", "ftp://", "ftps://", "git@")):
+        raise ValueError(f"Unsupported source scheme (only https://github.com URLs are allowed): {source}")
 
-    m = re.match(
-        r"^https?://github\.com/([^/]+)/([^/#?]+?)(?:\.git)?(?:/tree/([^/]+)(?:/(.+))?)?/?$",
-        src,
-    )
-    if m:
-        owner, repo, branch, subpath = m.groups()
+    if "://" in src:
+        parsed = urlparse(src)
+        if parsed.scheme.lower() != "https":
+            raise ValueError(f"Unsupported URL scheme {parsed.scheme!r}: only https://github.com URLs are allowed")
+        if (parsed.hostname or "").lower() != "github.com" or parsed.port is not None:
+            raise ValueError(f"Unsupported host {parsed.netloc!r}: only https://github.com URLs are allowed")
+        if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+            raise ValueError("GitHub URL must not contain credentials, query parameters, or fragments")
+
+        raw_path = parsed.path
+        decoded_path = unquote(raw_path)
+        if _has_traversal_or_backslash(raw_path) or _has_traversal_or_backslash(decoded_path):
+            raise ValueError(f"Path traversal is not allowed in GitHub URL: {source}")
+
+        trimmed_path = decoded_path.strip("/")
+        parts = trimmed_path.split("/") if trimmed_path else []
+        if len(parts) < 2:
+            raise ValueError(f"GitHub URL must include owner and repository: {source}")
+        owner = parts[0]
+        repo = parts[1][:-4] if parts[1].endswith(".git") else parts[1]
+        if not _is_safe_github_segment(owner) or not _is_safe_github_segment(repo):
+            raise ValueError(f"Invalid GitHub owner or repository name in source: {source}")
+
+        branch: str | None = None
+        subpath: str | None = None
+        if len(parts) > 2:
+            kind = parts[2]
+            if kind not in {"tree", "blob"} or len(parts) < 4:
+                raise ValueError(
+                    "GitHub URL path must be a repository root, /tree/<branch>[/<subpath>], or /blob/<branch>[/<subpath>]"
+                )
+            branch, br_err = validate_git_branch(parts[3])
+            if br_err or not branch or branch in {".", ".."}:
+                raise ValueError(f"Invalid branch name in GitHub URL: {parts[3]!r}")
+            sub_parts = parts[4:]
+            for seg in sub_parts:
+                if not seg or seg in {".", ".."} or "\\" in seg:
+                    raise ValueError(f"Invalid subpath segment in GitHub URL: {source}")
+            if kind == "blob" and sub_parts and sub_parts[-1].lower() == "skill.md":
+                sub_parts = sub_parts[:-1]
+            subpath = "/".join(sub_parts) if sub_parts else None
         return f"https://github.com/{owner}/{repo}.git", branch, subpath, skill_hint
 
-    if src.startswith("git@github.com:"):
-        tail = src[len("git@github.com:") :].rstrip("/")
-        if tail.endswith(".git"):
-            tail = tail[:-4]
-        parts = tail.split("/")
-        if len(parts) >= 2:
-            owner, repo = parts[0], parts[1]
-            subpath = "/".join(parts[2:]) if len(parts) > 2 else None
-            return f"git@github.com:{owner}/{repo}.git", None, subpath, skill_hint
+    if "@" in src:
+        repo_part, skill_hint = src.split("@", 1)
+        if (
+            not skill_hint
+            or "/" in skill_hint
+            or "\\" in skill_hint
+            or skill_hint in {".", ".."}
+            or skill_hint.startswith("-")
+        ):
+            raise ValueError(f"Invalid skill selector in source: {source}")
+        src = repo_part
 
-    m2 = re.match(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)(?:/(.+))?$", src)
-    if m2:
-        owner, repo, subpath = m2.groups()
-        return f"https://github.com/{owner}/{repo}.git", None, subpath, skill_hint
+    if _has_traversal_or_backslash(src) or ":" in src:
+        raise ValueError(f"Unsupported source format: {source}")
 
-    raise ValueError(f"Unsupported source format: {source}")
+    segs = src.strip("/").split("/") if src.strip("/") else []
+    if len(segs) < 2:
+        raise ValueError(f"Unsupported source format: {source}")
+    owner = segs[0]
+    repo = segs[1][:-4] if segs[1].endswith(".git") else segs[1]
+    if not _is_safe_github_segment(owner) or not _is_safe_github_segment(repo):
+        raise ValueError(f"Unsupported source format: {source}")
+    sub_segs = segs[2:]
+    for seg in sub_segs:
+        if not seg or seg in {".", ".."} or seg.startswith("-"):
+            raise ValueError(f"Invalid subpath segment in source: {source}")
+    subpath = "/".join(sub_segs) if sub_segs else None
+    return f"https://github.com/{owner}/{repo}.git", None, subpath, skill_hint
 
 
 def safe_target_name(name: str) -> str:
@@ -1724,8 +1930,9 @@ def cmd_add(args: argparse.Namespace) -> int:
             if not branch:
                 branch = detected_branch
             if subpath:
-                cand_sub = (repo_dir / subpath).resolve()
-                if not cand_sub.is_relative_to(repo_dir) or not cand_sub.exists():
+                cand_raw = repo_dir / subpath
+                cand_sub = cand_raw.resolve()
+                if not cand_sub.is_relative_to(repo_dir) or not cand_sub.is_dir():
                     print(f"error: invalid or missing subpath in repo: {subpath}", file=sys.stderr)
                     return 1
                 search_root = cand_sub
@@ -2766,11 +2973,20 @@ def _print_check_updates_report(report: dict[str, Any]) -> None:
             print(f"  - {err['repo_url']} (skills: {skills_label}): {err['error']}")
 
 
+def _write_check_updates_output_file(output_path_raw: str | None, report: dict[str, Any]) -> None:
+    if not output_path_raw:
+        return
+    out_path = Path(output_path_raw).expanduser()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(out_path, json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+
+
 def cmd_check_updates(args: argparse.Namespace) -> int:
     root = Path(getattr(args, "check_root", None) or args.root).expanduser().resolve()
     lock = load_lockfile(root)
     skills_map: dict[str, Any] = lock.get("skills", {}) if isinstance(lock.get("skills"), dict) else {}
     json_out = bool(getattr(args, "json", False))
+    output_file = getattr(args, "output", None)
 
     if args.names:
         targets: list[str] = []
@@ -2814,6 +3030,8 @@ def cmd_check_updates(args: argparse.Namespace) -> int:
                 "up_to_date": [],
                 "errors": [],
             }
+            record_update_check_state(root, empty_report)
+            _write_check_updates_output_file(output_file, empty_report)
             if json_out:
                 print(json.dumps(empty_report, indent=2, ensure_ascii=False))
             else:
@@ -3168,12 +3386,312 @@ def cmd_check_updates(args: argparse.Namespace) -> int:
         "errors": errors,
     }
 
+    if not errors or updates or up_to_date:
+        record_update_check_state(root, report)
+    _write_check_updates_output_file(output_file, report)
+
     if json_out:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         _print_check_updates_report(report)
 
     return 0 if not errors else 1
+
+
+def _launch_agents_dir() -> Path:
+    return Path.home() / "Library" / "LaunchAgents"
+
+
+def _build_weekly_check_argv(library_root: Path, report_path: Path) -> list[str]:
+    return [
+        sys.executable,
+        "-B",
+        str(Path(__file__).resolve()),
+        "--root",
+        str(library_root),
+        "check-updates",
+        "--json",
+        "--output",
+        str(report_path),
+    ]
+
+
+def _format_weekly_crontab_line(
+    library_root: Path,
+    state_dir: Path,
+    report_path: Path,
+    *,
+    weekday: int,
+    hour: int,
+    minute: int,
+) -> str:
+    argv = _build_weekly_check_argv(library_root, report_path)
+    cmd = f"SKILLCTL_STATE_DIR={shlex.quote(str(state_dir))} " + " ".join(shlex.quote(a) for a in argv)
+    return f"{minute} {hour} * * {weekday} {cmd} >/dev/null 2>&1"
+
+
+def cmd_schedule_updates(args: argparse.Namespace) -> int:
+    root = Path(getattr(args, "schedule_root", None) or args.root).expanduser().resolve()
+    state_dir = skillctl_state_dir()
+    report_path = weekly_updates_report_path()
+    state_path = update_check_state_path()
+    json_out = bool(getattr(args, "json", False))
+    weekday = int(getattr(args, "weekday", 1))
+    hour = int(getattr(args, "hour", 9))
+    minute = int(getattr(args, "minute", 0))
+
+    if getattr(args, "enable", False):
+        action = "enable"
+    elif getattr(args, "disable", False):
+        action = "disable"
+    else:
+        action = "status"
+
+    last_at, updates_due = get_library_update_check_status(root)
+    plat = sys.platform
+    check_argv = _build_weekly_check_argv(root, report_path)
+    crontab_line = _format_weekly_crontab_line(
+        root,
+        state_dir,
+        report_path,
+        weekday=weekday,
+        hour=hour,
+        minute=minute,
+    )
+
+    if plat == "darwin":
+        plist_path = _launch_agents_dir() / f"{LAUNCHD_UPDATES_LABEL}.plist"
+        launchctl_loaded: bool | None = None
+        launchctl_note: str | None = None
+
+        if action == "enable":
+            state_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(state_dir, 0o700)
+            except OSError:
+                pass
+            plist_path.parent.mkdir(parents=True, exist_ok=True)
+            plist_payload = {
+                "Label": LAUNCHD_UPDATES_LABEL,
+                "ProgramArguments": check_argv,
+                "EnvironmentVariables": {
+                    "SKILLCTL_STATE_DIR": str(state_dir),
+                    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                },
+                "StartCalendarInterval": {
+                    "Weekday": weekday,
+                    "Hour": hour,
+                    "Minute": minute,
+                },
+                "RunAtLoad": False,
+                "StandardOutPath": str(state_dir / "weekly-updates.stdout.log"),
+                "StandardErrorPath": str(state_dir / "weekly-updates.stderr.log"),
+            }
+            plist_xml = plistlib.dumps(plist_payload, fmt=plistlib.FMT_XML).decode("utf-8")
+            atomic_write_text(plist_path, plist_xml)
+
+            uid_domain = f"gui/{os.getuid()}"
+            try:
+                subprocess.run(
+                    ["launchctl", "bootout", uid_domain, str(plist_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                boot_res = subprocess.run(
+                    ["launchctl", "bootstrap", uid_domain, str(plist_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if boot_res.returncode == 0:
+                    launchctl_loaded = True
+                else:
+                    load_res = subprocess.run(
+                        ["launchctl", "load", "-w", str(plist_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    launchctl_loaded = load_res.returncode == 0
+                    if not launchctl_loaded:
+                        launchctl_note = (boot_res.stderr or load_res.stderr or "launchctl load failed").strip()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                launchctl_loaded = False
+                launchctl_note = str(exc)
+
+            payload: dict[str, Any] = {
+                "status": "ok",
+                "action": "enable",
+                "platform": "darwin",
+                "read_only": True,
+                "auto_update": False,
+                "enabled": True,
+                "label": LAUNCHD_UPDATES_LABEL,
+                "plist_path": str(plist_path),
+                "library_root": str(root),
+                "report_path": str(report_path),
+                "state_path": str(state_path),
+                "schedule": {"weekday": weekday, "hour": hour, "minute": minute},
+                "launchctl_loaded": launchctl_loaded,
+                "launchctl_note": launchctl_note,
+                "last_update_check_at": last_at,
+                "updates_check_due": updates_due,
+            }
+        elif action == "disable":
+            removed = False
+            if plist_path.exists() or plist_path.is_symlink():
+                uid_domain = f"gui/{os.getuid()}"
+                try:
+                    bootout_res = subprocess.run(
+                        ["launchctl", "bootout", uid_domain, str(plist_path)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if bootout_res.returncode != 0:
+                        subprocess.run(
+                            ["launchctl", "unload", "-w", str(plist_path)],
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                plist_path.unlink(missing_ok=True)
+                removed = True
+
+            payload = {
+                "status": "ok",
+                "action": "disable",
+                "platform": "darwin",
+                "read_only": True,
+                "auto_update": False,
+                "enabled": False,
+                "removed": removed,
+                "label": LAUNCHD_UPDATES_LABEL,
+                "plist_path": str(plist_path),
+                "library_root": str(root),
+                "report_path": str(report_path),
+                "state_path": str(state_path),
+                "last_update_check_at": last_at,
+                "updates_check_due": updates_due,
+            }
+        else:
+            enabled = plist_path.is_file()
+            sched_info: dict[str, Any] | None = None
+            configured_root: str | None = None
+            if enabled:
+                try:
+                    parsed_plist = plistlib.loads(plist_path.read_bytes())
+                    cal = parsed_plist.get("StartCalendarInterval")
+                    if isinstance(cal, dict):
+                        sched_info = {
+                            "weekday": cal.get("Weekday"),
+                            "hour": cal.get("Hour"),
+                            "minute": cal.get("Minute"),
+                        }
+                    pargs = parsed_plist.get("ProgramArguments")
+                    if isinstance(pargs, list) and "--root" in pargs:
+                        ridx = pargs.index("--root")
+                        if ridx + 1 < len(pargs):
+                            configured_root = str(pargs[ridx + 1])
+                except (OSError, plistlib.InvalidFileException, ValueError):
+                    pass
+
+            payload = {
+                "status": "ok",
+                "action": "status",
+                "platform": "darwin",
+                "read_only": True,
+                "auto_update": False,
+                "enabled": enabled,
+                "label": LAUNCHD_UPDATES_LABEL,
+                "plist_path": str(plist_path),
+                "library_root": str(root),
+                "configured_root": configured_root,
+                "report_path": str(report_path),
+                "report_exists": report_path.is_file(),
+                "state_path": str(state_path),
+                "schedule": sched_info,
+                "last_update_check_at": last_at,
+                "updates_check_due": updates_due,
+            }
+
+        if json_out:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"Weekly Update Check Schedule (macOS LaunchAgent — read-only, never runs update)")
+            print(f"  Action:              {payload['action']}")
+            print(f"  Enabled:             {payload['enabled']}")
+            print(f"  Label:               {LAUNCHD_UPDATES_LABEL}")
+            print(f"  Plist path:          {plist_path}")
+            print(f"  Library root:        {root}")
+            print(f"  Report output:       {report_path}")
+            print(f"  Last check:          {last_at or 'never'}")
+            print(f"  Updates check due:   {updates_due}")
+            if action == "enable" and launchctl_note:
+                print(f"  launchctl note:      {launchctl_note} (plist saved; load manually if needed)")
+        return 0
+
+    if plat.startswith("linux"):
+        payload = {
+            "status": "ok",
+            "action": action,
+            "platform": "linux",
+            "read_only": True,
+            "auto_update": False,
+            "supported_auto_install": False,
+            "library_root": str(root),
+            "report_path": str(report_path),
+            "report_exists": report_path.is_file(),
+            "state_path": str(state_path),
+            "schedule": {"weekday": weekday, "hour": hour, "minute": minute},
+            "crontab_line": crontab_line,
+            "last_update_check_at": last_at,
+            "updates_check_due": updates_due,
+        }
+        if json_out:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print("Weekly Update Check Schedule (Linux crontab — read-only, never runs update)")
+            print(f"  Library root:        {root}")
+            print(f"  Report output:       {report_path}")
+            print(f"  Last check:          {last_at or 'never'}")
+            print(f"  Updates check due:   {updates_due}")
+            if action == "disable":
+                print("  To disable, run `crontab -e` and remove the skillctl check-updates line.")
+            else:
+                print("  Add this line with `crontab -e`:")
+                print(f"    {crontab_line}")
+        return 0
+
+    payload = {
+        "status": "ok",
+        "action": action,
+        "platform": plat,
+        "read_only": True,
+        "auto_update": False,
+        "supported_auto_install": False,
+        "library_root": str(root),
+        "report_path": str(report_path),
+        "report_exists": report_path.is_file(),
+        "state_path": str(state_path),
+        "command": check_argv,
+        "last_update_check_at": last_at,
+        "updates_check_due": updates_due,
+    }
+    if json_out:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(f"Weekly Update Check Schedule ({plat} — read-only, never runs update)")
+        print(f"  Library root:        {root}")
+        print(f"  Report output:       {report_path}")
+        print(f"  Last check:          {last_at or 'never'}")
+        print(f"  Updates check due:   {updates_due}")
+        print("  Read-only command to schedule:")
+        print("    " + " ".join(shlex.quote(a) for a in check_argv))
+    return 0
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -5095,6 +5613,92 @@ def _print_migration_report(report: dict[str, Any], *, prune_migrated: bool, on_
         print("  Dry-run complete: 0 files modified. Re-run with --apply to execute.")
 
 
+def _extract_migrated_github_provenance(src_dir: Path) -> dict[str, Any] | None:
+    """Detect a legitimate .git repository inside a migrated skill pointing to https://github.com/..."""
+    git_dir = src_dir / ".git"
+    if not git_dir.is_dir() or git_dir.is_symlink():
+        return None
+    env = _git_safe_env()
+    try:
+        top_res = subprocess.run(
+            _safe_git_cmd("rev-parse", "--show-toplevel", repo_dir=src_dir),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+        if top_res.returncode != 0 or not top_res.stdout.strip():
+            return None
+        if Path(top_res.stdout.strip()).resolve() != src_dir.resolve():
+            return None
+
+        origin_res = subprocess.run(
+            _safe_git_cmd("config", "--local", "--get", "remote.origin.url", repo_dir=src_dir),
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+    if origin_res.returncode != 0:
+        return None
+    origin_url = origin_res.stdout.strip()
+    if not origin_url:
+        return None
+
+    safe_url, url_err = validate_git_repo_url(origin_url, allow_local_repo=False)
+    if url_err or not safe_url:
+        return None
+    parsed = urlparse(safe_url)
+    if parsed.scheme.lower() != "https" or (parsed.hostname or "").lower() != "github.com" or parsed.port is not None:
+        return None
+    parts = [p for p in parsed.path.strip("/").split("/") if p]
+    if len(parts) != 2:
+        return None
+    owner = parts[0]
+    repo = parts[1][:-4] if parts[1].endswith(".git") else parts[1]
+    if not _is_safe_github_segment(owner) or not _is_safe_github_segment(repo):
+        return None
+
+    try:
+        commit_sha, raw_branch = git_head_info(src_dir)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if not commit_sha or not _GIT_SHA_RE.fullmatch(commit_sha):
+        return None
+
+    valid_branch, br_err = validate_git_branch(raw_branch)
+    if br_err:
+        valid_branch = None
+
+    return {
+        "source_type": "github",
+        "source": f"https://github.com/{owner}/{repo}",
+        "repo_url": f"https://github.com/{owner}/{repo}.git",
+        "branch": valid_branch,
+        "subpath": None,
+        "commit_sha": commit_sha,
+        "updated_at": utc_now_iso(),
+    }
+
+
+def _build_migrated_lock_override(src_dir: Path, *, default_source_type: str = "migrated") -> dict[str, Any]:
+    gh_meta = _extract_migrated_github_provenance(src_dir)
+    if gh_meta is not None:
+        return gh_meta
+    return {
+        "source_type": default_source_type,
+        "source": str(src_dir),
+        "repo_url": None,
+        "branch": None,
+        "subpath": None,
+        "commit_sha": None,
+        "updated_at": utc_now_iso(),
+    }
+
+
 def cmd_migrate(args: argparse.Namespace) -> int:
     lib_root = Path(args.library or args.root).expanduser().resolve()
     is_apply = bool(args.apply)
@@ -5165,15 +5769,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             )
         reserved_names.add(item["name"])
         reserved_folders.add(target_folder)
-        overrides[item["name"]] = {
-            "source_type": "migrated",
-            "source": str(src_dir),
-            "repo_url": None,
-            "branch": None,
-            "subpath": None,
-            "commit_sha": None,
-            "updated_at": utc_now_iso(),
-        }
+        overrides[item["name"]] = _build_migrated_lock_override(src_dir, default_source_type="migrated")
         actions_taken["copied"].append(
             {
                 "name": item["name"],
@@ -5249,15 +5845,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
                     cname, src_root, lib_root, reserved_names, reserved_folders
                 )
                 dest = _install_variant_copy(src_dir, lib_root, variant_name)
-                overrides[variant_name] = {
-                    "source_type": "migrated-conflict-copy",
-                    "source": str(src_dir),
-                    "repo_url": None,
-                    "branch": None,
-                    "subpath": None,
-                    "commit_sha": None,
-                    "updated_at": utc_now_iso(),
-                }
+                overrides[variant_name] = _build_migrated_lock_override(
+                    src_dir, default_source_type="migrated-conflict-copy"
+                )
                 actions_taken["conflict_variants_saved"].append(
                     {
                         "original_name": cname,
@@ -5272,15 +5862,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             dest = Path(conflict["library_path"])
             create_backup_snapshot(lib_root, f"migrate-replace-{cname}", rel_paths=[dest.relative_to(lib_root).as_posix()])
             stage_and_swap_skill_dir(src_dir, dest)
-            overrides[cname] = {
-                "source_type": "migrated",
-                "source": str(src_dir),
-                "repo_url": None,
-                "branch": None,
-                "subpath": None,
-                "commit_sha": None,
-                "updated_at": utc_now_iso(),
-            }
+            overrides[cname] = _build_migrated_lock_override(src_dir, default_source_type="migrated")
             actions_taken["conflicts_replaced"].append(
                 {"name": cname, "source_path": str(src_dir), "target_path": str(dest)}
             )
@@ -5292,15 +5874,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             stage_and_swap_skill_dir(src_dir, dest)
             reserved_names.add(cname)
             reserved_folders.add(target_folder)
-            overrides[cname] = {
-                "source_type": "migrated",
-                "source": str(src_dir),
-                "repo_url": None,
-                "branch": None,
-                "subpath": None,
-                "commit_sha": None,
-                "updated_at": utc_now_iso(),
-            }
+            overrides[cname] = _build_migrated_lock_override(src_dir, default_source_type="migrated")
             actions_taken["copied"].append(
                 {"name": cname, "source_path": str(src_dir), "target_path": str(dest), "sha256": src["sha256"]}
             )
@@ -5524,8 +6098,64 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="SkillLibrary root path (overrides top-level --root)",
     )
+    p_chk.add_argument(
+        "--output",
+        default=None,
+        help="Optional file path to write the JSON report atomically (read-only check)",
+    )
     p_chk.add_argument("--json", action="store_true", help="Output JSON report")
     p_chk.set_defaults(func=cmd_check_updates)
+
+    # schedule-updates
+    p_sched = sub.add_parser(
+        "schedule-updates",
+        help="Optional read-only weekly check-updates scheduler (macOS LaunchAgent or Linux crontab snippet; never runs update)",
+    )
+    sched_mode = p_sched.add_mutually_exclusive_group()
+    sched_mode.add_argument(
+        "--status",
+        action="store_true",
+        help="Show weekly update check schedule status (default)",
+    )
+    sched_mode.add_argument(
+        "--enable",
+        action="store_true",
+        help="Enable weekly read-only check-updates schedule (macOS LaunchAgent; prints crontab on Linux)",
+    )
+    sched_mode.add_argument(
+        "--disable",
+        action="store_true",
+        help="Disable weekly read-only check-updates schedule",
+    )
+    p_sched.add_argument(
+        "--root",
+        dest="schedule_root",
+        default=None,
+        help="SkillLibrary root path (overrides top-level --root)",
+    )
+    p_sched.add_argument(
+        "--weekday",
+        type=int,
+        choices=range(0, 7),
+        default=1,
+        help="Day of week 0=Sun..6=Sat (default: 1 = Monday)",
+    )
+    p_sched.add_argument(
+        "--hour",
+        type=int,
+        choices=range(0, 24),
+        default=9,
+        help="Hour of day 0-23 (default: 9)",
+    )
+    p_sched.add_argument(
+        "--minute",
+        type=int,
+        choices=range(0, 60),
+        default=0,
+        help="Minute of hour 0-59 (default: 0)",
+    )
+    p_sched.add_argument("--json", action="store_true", help="Output JSON report")
+    p_sched.set_defaults(func=cmd_schedule_updates)
 
     # update
     p_upd = sub.add_parser("update", help="Update GitHub-installed skills recorded in skills.lock.json")

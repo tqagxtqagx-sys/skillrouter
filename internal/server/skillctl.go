@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	installSkillTimeout = 2 * time.Minute
-	maxSubprocessBytes  = 1 << 20 // 1 MiB cap per stream
+	installSkillTimeout     = 2 * time.Minute
+	checkUpdatesTimeout     = 2 * time.Minute
+	updateCheckDueThreshold = 7 * 24 * time.Hour
+	maxSubprocessBytes      = 1 << 20 // 1 MiB cap per stream
 )
 
 var (
@@ -187,8 +189,10 @@ func validateOnConflict(raw string) (string, error) {
 	return trimmed, nil
 }
 
-// validateInstallSource ensures source is either a safe HTTPS GitHub repo/tree URL
+// validateInstallSource ensures source is either a safe HTTPS GitHub repo/tree/blob URL
 // (or owner/repo shorthand) or an existing local directory without path traversal or escaping symlinks.
+// GitHub /blob/<branch>/<subpath>/SKILL.md (or /blob/<branch>/<subpath>) URLs are safely normalized
+// to their corresponding /tree/<branch>[/<subpath>] directory URL.
 func validateInstallSource(raw string) (string, bool, error) {
 	src := strings.TrimSpace(raw)
 	if src == "" {
@@ -205,7 +209,7 @@ func validateInstallSource(raw string) (string, bool, error) {
 		return "", false, errors.New("unsupported git remote helper scheme in source")
 	}
 
-	// URL form: only allow HTTPS github.com repo/tree URLs
+	// URL form: only allow HTTPS github.com repo/tree/blob URLs
 	if strings.Contains(src, "://") {
 		parsed, err := url.Parse(src)
 		if err != nil {
@@ -220,6 +224,9 @@ func validateInstallSource(raw string) (string, bool, error) {
 		if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return "", false, errors.New("GitHub URL must not contain credentials, query parameters, or fragments")
 		}
+		if hasPathTraversalSegment(parsed.Path) || (parsed.RawPath != "" && hasPathTraversalSegment(parsed.RawPath)) || strings.Contains(parsed.Path, "\\") {
+			return "", false, errors.New("path traversal is not allowed in GitHub URL subpath")
+		}
 		cleanParts := strings.Split(strings.Trim(parsed.Path, "/"), "/")
 		if len(cleanParts) < 2 {
 			return "", false, errors.New("GitHub URL must include owner and repository")
@@ -230,18 +237,28 @@ func validateInstallSource(raw string) (string, bool, error) {
 			return "", false, errors.New("invalid GitHub owner or repository name")
 		}
 		if len(cleanParts) > 2 {
-			if cleanParts[2] != "tree" || len(cleanParts) < 4 {
-				return "", false, errors.New("GitHub URL path must be a repository root or /tree/<branch>[/<subpath>]")
+			kind := cleanParts[2]
+			if (kind != "tree" && kind != "blob") || len(cleanParts) < 4 {
+				return "", false, errors.New("GitHub URL path must be a repository root, /tree/<branch>[/<subpath>], or /blob/<branch>[/<subpath>]")
 			}
 			branch := cleanParts[3]
 			if !validGHBranchRe.MatchString(branch) || hasPathTraversalSegment(branch) {
 				return "", false, fmt.Errorf("invalid branch name %q in GitHub URL", branch)
 			}
-			if len(cleanParts) > 4 {
-				subpath := strings.Join(cleanParts[4:], "/")
-				if hasPathTraversalSegment(subpath) || strings.Contains(subpath, "\\") {
+			subParts := cleanParts[4:]
+			for _, seg := range subParts {
+				if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "\\") {
 					return "", false, errors.New("path traversal is not allowed in GitHub URL subpath")
 				}
+			}
+			if kind == "blob" {
+				if len(subParts) > 0 && strings.EqualFold(subParts[len(subParts)-1], "SKILL.md") {
+					subParts = subParts[:len(subParts)-1]
+				}
+				if len(subParts) == 0 {
+					return fmt.Sprintf("https://github.com/%s/%s/tree/%s", owner, repo, branch), false, nil
+				}
+				return fmt.Sprintf("https://github.com/%s/%s/tree/%s/%s", owner, repo, branch, strings.Join(subParts, "/")), false, nil
 			}
 		}
 		return src, false, nil
@@ -392,4 +409,147 @@ func parseSkillctlAddJSON(raw string) (skillctlAddReport, error) {
 		return rep, fmt.Errorf("parse skillctl add output: %w", err)
 	}
 	return rep, nil
+}
+
+func validateCheckUpdatesNames(names []string) ([]string, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(names))
+	validated := make([]string, 0, len(names))
+	for _, raw := range names {
+		if strings.TrimSpace(raw) == "" {
+			return nil, errors.New("skill name in names must not be empty")
+		}
+		clean, err := validateInstallName(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		validated = append(validated, clean)
+	}
+	return validated, nil
+}
+
+func parseSkillctlCheckUpdatesJSON(raw string) (checkUpdatesOutput, error) {
+	var rep checkUpdatesOutput
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return rep, errors.New("empty JSON output from skillctl check-updates")
+	}
+	if err := json.Unmarshal([]byte(trimmed), &rep); err != nil {
+		return rep, fmt.Errorf("parse skillctl check-updates output: %w", err)
+	}
+	if rep.Status == "" {
+		return rep, errors.New("unexpected JSON output from skillctl check-updates: missing status")
+	}
+	if rep.Updates == nil {
+		rep.Updates = []updateSkillEntry{}
+	}
+	if rep.UpToDate == nil {
+		rep.UpToDate = []upToDateSkillEntry{}
+	}
+	if rep.Errors == nil {
+		rep.Errors = []updateErrorEntry{}
+	}
+	return rep, nil
+}
+
+func skillctlStateDir() (string, error) {
+	if envDir := strings.TrimSpace(os.Getenv("SKILLCTL_STATE_DIR")); envDir != "" {
+		if strings.HasPrefix(envDir, "~/") || envDir == "~" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", err
+			}
+			if envDir == "~" {
+				return home, nil
+			}
+			return filepath.Join(home, envDir[2:]), nil
+		}
+		return envDir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "state", "skillctl"), nil
+}
+
+func canonicalPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return filepath.Clean(trimmed)
+	}
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(eval)
+	}
+	return filepath.Clean(abs)
+}
+
+type updateCheckLibraryState struct {
+	LastUpdateCheckAt string `json:"last_update_check_at"`
+}
+
+type updateCheckStateFile struct {
+	LastUpdateCheckAt string                             `json:"last_update_check_at"`
+	LibraryRoot       string                             `json:"library_root"`
+	ByLibrary         map[string]updateCheckLibraryState `json:"by_library"`
+}
+
+// readUpdateCheckStatus reads $SKILLCTL_STATE_DIR/update_check_state.json and returns
+// (last_update_check_at, updates_check_due). A missing, unreadable, or >= 7 day old
+// timestamp reports updates_check_due=true.
+func readUpdateCheckStatus(primaryRoot string, now time.Time) (string, bool) {
+	stateDir, err := skillctlStateDir()
+	if err != nil || stateDir == "" {
+		return "", true
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, "update_check_state.json"))
+	if err != nil {
+		return "", true
+	}
+	var st updateCheckStateFile
+	if err := json.Unmarshal(data, &st); err != nil {
+		return "", true
+	}
+
+	targetCanon := canonicalPath(primaryRoot)
+	var rawTS string
+	if len(st.ByLibrary) > 0 {
+		if entry, ok := st.ByLibrary[targetCanon]; ok {
+			rawTS = strings.TrimSpace(entry.LastUpdateCheckAt)
+		} else {
+			for k, entry := range st.ByLibrary {
+				if canonicalPath(k) == targetCanon {
+					rawTS = strings.TrimSpace(entry.LastUpdateCheckAt)
+					break
+				}
+			}
+		}
+	} else {
+		if strings.TrimSpace(st.LibraryRoot) == "" || canonicalPath(st.LibraryRoot) == targetCanon {
+			rawTS = strings.TrimSpace(st.LastUpdateCheckAt)
+		}
+	}
+
+	if rawTS == "" {
+		return "", true
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, rawTS)
+	if err != nil {
+		return "", true
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	due := now.UTC().Sub(parsed.UTC()) >= updateCheckDueThreshold
+	return rawTS, due
 }

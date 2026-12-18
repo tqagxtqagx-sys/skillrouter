@@ -48,7 +48,9 @@ SkillRouter splits storage, retrieval, and lifecycle management cleanly:
 ~/.local/state/skillctl/          <-- Off-tree safety storage (override via SKILLCTL_STATE_DIR)
 ├── backups/                      <-- Automatic pre-mutation snapshots (retains latest 20)
 ├── archives/                     <-- Verified .tar.gz archives before pruning legacy copies
-└── external-configs/             <-- Timestamped backups of modified MCP client configs
+├── external-configs/             <-- Timestamped backups of modified MCP client configs
+├── update_check_state.json       <-- Timestamp of last read-only check-updates run (feeds health())
+└── weekly-updates-report.json    <-- Optional weekly read-only report written by schedule-updates
 ```
 
 ### The Three-Step Progressive Disclosure Contract
@@ -73,7 +75,7 @@ SkillRouter also registers an MCP resource at `skillrouter://find-skills` contai
 | `--skills-dir <dir>` (repeatable) | `SKILLROUTER_SKILLS_DIRS` | *(required)* | One or more Agent Skill root directories. |
 | `--embedding-url <url>` | `SKILLROUTER_EMBEDDING_URL` | *(unset)* | OpenAI-compatible `/v1/embeddings` endpoint for hybrid mode. |
 | `--embedding-model <model>` | `SKILLROUTER_EMBEDDING_MODEL` | *(unset)* | Embedding model name (must be paired with `--embedding-url`). |
-| *(env only)* | `SKILLROUTER_EMBEDDING_API_KEY` | *(unset)* | Optional Bearer token sent to the embeddings endpoint. |
+| *(env only)* | `SKILLROUTER_EMBEDDING_API_KEY` | *(unset)* | Optional Bearer token sent to the embeddings endpoint (rejected over remote `http://`; `http://` allowed only for `localhost`, `127.0.0.1`, `[::1]`). |
 | `--max-file-bytes <bytes>` | — | `1048576` (1 MiB) | Maximum `SKILL.md` size accepted during catalogue load. |
 | `--auto-ingest` | — | `false` | Opt-in background watcher for native agent skill folders. |
 | `--auto-ingest-interval <dur>` | — | `30s` | Polling interval when `--auto-ingest` is enabled. |
@@ -84,7 +86,7 @@ SkillRouter also registers an MCP resource at `skillrouter://find-skills` contai
 
 ## MCP Tools Reference
 
-SkillRouter exposes **6 MCP tools** over stdio. All examples below use the sample skills bundled in [`examples/`](../examples/) (`api-design` and `code-review`).
+SkillRouter exposes **7 MCP tools** over stdio. All examples below use the sample skills bundled in [`examples/`](../examples/) (`api-design` and `code-review`).
 
 ### 1. `search_skills`
 
@@ -165,7 +167,7 @@ Install a validated skill straight from GitHub or a local folder into your prima
 
 - **Arguments:**
   - `source` (`string`, required): Accepted formats:
-    - HTTPS GitHub repo or tree URL: `https://github.com/owner/repo` or `https://github.com/owner/repo/tree/<branch>/<subpath>`
+    - HTTPS GitHub repo, tree, or blob URL: `https://github.com/owner/repo`, `https://github.com/owner/repo/tree/<branch>/<subpath>`, `https://github.com/owner/repo/blob/<branch>/<subpath>/SKILL.md`, or `https://github.com/owner/repo/blob/<branch>/<subpath>` (blob URLs are safely normalized to their skill directory subpath)
     - GitHub shorthand: `owner/repo`, `owner/repo@skill`, or `owner/repo/subpath`
     - Existing non-symlink local directory containing `SKILL.md`
   - `name` (`string`, optional): Custom destination/frontmatter name (alphanumeric start; only letters, digits, `.`, `_`, `-`).
@@ -182,16 +184,32 @@ Install a validated skill straight from GitHub or a local folder into your prima
 { "source": "https://github.com/example-org/agent-skills/tree/main/examples/api-design", "dry_run": false, "on_conflict": "skip" }
 ```
 
-### 5. `health`
+### 5. `check_updates`
 
-Inspect server status, indexed skill count, search mode, disk drift, shadowed collisions, and invalid skills.
+Read-only inspection of upstream GitHub updates for skills recorded in `skills.lock.json` (invokes `skillctl --root <primary_root> check-updates --json` without modifying any library files). Also updates `$SKILLCTL_STATE_DIR/update_check_state.json`.
+
+- **Arguments:**
+  - `names` (`string[]`, optional): Specific GitHub-tracked skill names to check (omit to check all GitHub-tracked skills).
+- **Response fields:** `status`, `read_only`, `library_root`, `checked_at`, `checked_skills`, `checked_repos`, `repos_unchanged`, `repos_changed`, `updates_available`, `up_to_date_count`, `local_conflicts_count`, `error_count`, `updates` (with commits, changed files, bounded `SKILL.md` diff snippet, and local conflict flags), `up_to_date`, `errors`.
+- **Annotations:** `readOnlyHint: true`, `idempotentHint: true`.
+
+```json
+// Request (check all GitHub-tracked skills, or pass {"names": ["api-design"]})
+{}
+```
+
+### 6. `health`
+
+Inspect server status, indexed skill count, search mode, disk drift, shadowed collisions, invalid skills, and weekly update-check freshness.
 
 - **Arguments:** none (`{}`).
 - **Response fields:**
   - `status`: `"ok"` or `"degraded"` (degraded if `drift_error`, `semantic_error`, `invalid_count > 0`, or `shadowed` collisions exist).
   - `skills`, `roots`, `stale`, `search_mode` (`"lexical"` or `"hybrid"`), `embedding_backend`, `semantic_error`, `drift_error`, `shadowed`, `invalid_count`, `invalid_skills`.
+  - `last_update_check_at`: ISO-8601 UTC timestamp from `$SKILLCTL_STATE_DIR/update_check_state.json` (omitted if never checked).
+  - `updates_check_due`: `true` if 7+ days have elapsed since `last_update_check_at` or no check has been recorded yet.
 
-### 6. `reindex`
+### 7. `reindex`
 
 Force an immediate full rescan of all configured `--skills-dir` roots and rebuild the in-memory lexical (and semantic, if enabled) index.
 
@@ -227,7 +245,7 @@ skillctl init --library "$HOME/SkillLibrary" --force --json   # Overwrite .gitig
 
 Safely consolidate scattered skills from native agent directories into your central SkillLibrary.
 
-By default, scans up to 11 native folders if present: `~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, `~/.gemini/skills`, `~/.gemini/antigravity/skills`, `~/.gemini/config/skills`, `~/.cursor/skills`, `~/.config/opencode/skills`, `~/.copilot/skills`, `~/.pi/agent/skills`, and `~/.windsurf/skills` (override with repeatable `--source <dir>`).
+By default, scans up to 11 native folders if present: `~/.agents/skills`, `~/.codex/skills`, `~/.claude/skills`, `~/.gemini/skills`, `~/.gemini/antigravity/skills`, `~/.gemini/config/skills`, `~/.cursor/skills`, `~/.config/opencode/skills`, `~/.copilot/skills`, `~/.pi/agent/skills`, and `~/.windsurf/skills` (override with repeatable `--source <dir>`). If a migrated skill folder contains a legitimate `.git` repository whose `origin` remote matches `https://github.com/<owner>/<repo>`, `migrate` preserves `source_type: "github"`, `repo_url`, `branch`, and `commit_sha` in `skills.lock.json` (while stripping `.git` from the central copy) so `check-updates` continues tracking it automatically.
 
 ```bash
 # Always preview first (default mode is --dry-run)
@@ -286,7 +304,7 @@ skillctl backup-config "$HOME/.claude.json"
 
 #### `skillctl add <source>`
 
-Install validated skill(s) from a local directory or GitHub repository (`owner/repo`, `owner/repo@skill`, or HTTPS URL) and atomically sync lockfile, inventory, and routing metadata.
+Install validated skill(s) from a local directory or GitHub repository (`owner/repo`, `owner/repo@skill`, or HTTPS repo/`/tree/...`/`/blob/.../SKILL.md` URL) and atomically sync lockfile, inventory, and routing metadata.
 
 ```bash
 # Inspect skills inside a multi-skill repository without installing
@@ -311,11 +329,24 @@ skillctl list --scope personal --json
 
 #### `skillctl check-updates [names...]`
 
-Read-only inspection of upstream updates for GitHub-tracked skills in `skills.lock.json` (0 files modified). Supports `--root`, `--json`, and optional skill name filters. See [Safe Weekly Update Workflow](#safe-weekly-update-workflow).
+Read-only inspection of upstream updates for GitHub-tracked skills in `skills.lock.json` (0 library files modified). Updates `$SKILLCTL_STATE_DIR/update_check_state.json` and supports `--root`, `--json`, `--output <file>`, and optional skill name filters. See [Safe Weekly Update Workflow](#safe-weekly-update-workflow).
 
 ```bash
 skillctl check-updates
 skillctl check-updates api-design code-review --json
+```
+
+#### `skillctl schedule-updates --status | --enable | --disable`
+
+Optional read-only weekly update-check scheduler (never runs `skillctl update` automatically):
+
+- On **macOS**, `--enable` creates and loads a lightweight LaunchAgent (`com.skillrouter.skillctl.weekly-updates`) that runs `skillctl check-updates --json --output "$SKILLCTL_STATE_DIR/weekly-updates-report.json"` once per week (`RunAtLoad=false`), and `--disable` unloads and removes it.
+- On **Linux**, prints a ready-to-use `crontab` line saving the same read-only report.
+
+```bash
+skillctl --root "$HOME/SkillLibrary" schedule-updates --status
+skillctl --root "$HOME/SkillLibrary" schedule-updates --enable --weekday 1 --hour 9
+skillctl --root "$HOME/SkillLibrary" schedule-updates --disable
 ```
 
 #### `skillctl update [names...]`
@@ -404,7 +435,9 @@ skillctl backups restore 20260410T120000Z-update-12345
 
 SkillRouter intentionally avoids silent auto-updates for third-party skills. Run this weekly human-in-the-loop routine instead:
 
-### Step 1 — Run the Read-Only Check
+### Step 1 — Detect Due Checks & Run the Read-Only Check
+
+`health()` tracks `$SKILLCTL_STATE_DIR/update_check_state.json` automatically and returns `updates_check_due: true` when 7+ days have elapsed (or before the first check). You can invoke the read-only `check_updates` MCP tool directly from your agent, run `skillctl check-updates` in your terminal, or enable optional read-only weekly report generation with `skillctl schedule-updates --enable`:
 
 ```bash
 skillctl --root "$HOME/SkillLibrary" check-updates
@@ -412,6 +445,8 @@ skillctl --root "$HOME/SkillLibrary" check-updates
 skillctl --root "$HOME/SkillLibrary" check-updates --json
 # Or check specific skills only:
 skillctl --root "$HOME/SkillLibrary" check-updates api-design code-review
+# Optional read-only weekly report schedule (never auto-updates skills):
+skillctl --root "$HOME/SkillLibrary" schedule-updates --status
 ```
 
 How `check-updates` stays fast and safe:
@@ -471,7 +506,7 @@ skillrouter --skills-dir "$HOME/SkillLibrary" --auto-ingest --auto-ingest-interv
 
 ### Watched Directories
 
-When enabled, the watcher polls these 6 directories (skipping any directory that does not exist, is a symlink, or overlaps a configured `--skills-dir` root):
+When enabled, the watcher polls these 10 directories (aligned with `skillctl migrate`, skipping any directory that does not exist, is a symlink, or overlaps a configured `--skills-dir` root):
 
 - `~/.agents/skills`
 - `~/.claude/skills`
@@ -479,6 +514,10 @@ When enabled, the watcher polls these 6 directories (skipping any directory that
 - `~/.cursor/skills`
 - `~/.gemini/skills`
 - `~/.gemini/antigravity/skills`
+- `~/.config/opencode/skills`
+- `~/.copilot/skills`
+- `~/.pi/agent/skills`
+- `~/.windsurf/skills`
 
 ### Protection & Safety Rules
 
@@ -524,6 +563,7 @@ Or pass `--embedding-url` and `--embedding-model` directly in your MCP server `a
 **How hybrid mode operates:**
 
 - Embeds skills in batches of **32** (60-second HTTP timeout per batch) on index load/reload.
+- **Credential transport protection:** Refuses to transmit `SKILLROUTER_EMBEDDING_API_KEY` over unencrypted `http://` to non-local hosts (`http://` with an API key is permitted only for `localhost`, `127.0.0.1`, or `[::1]`; use `https://` for remote endpoints).
 - Combines calibrated lexical and cosine semantic scores: `final = 0.4 * lexical + 0.6 * semantic`, abstaining when `final <= 0.15`.
 - **Automatic lexical fallback:** If the embedding endpoint is unreachable or returns an error at startup or query time, SkillRouter degrades gracefully to lexical search instead of failing tool calls, and surfaces the exact reason in `health()` (`semantic_error`) and search responses (`degraded_reason`).
 
@@ -535,7 +575,7 @@ SkillRouter builds zero-CGO static binaries (`CGO_ENABLED=0`) for macOS, Linux, 
 
 | Platform | Architectures | Release Artifact | Current Verification Status | Notes |
 | --- | --- | --- | --- | --- |
-| **macOS** | `arm64`, `amd64` | `skillrouter_darwin_<arch>.tar.gz` | **Fully Tested** | Tested end-to-end on real macOS environments (`install.sh` including Rosetta 2 Apple Silicon detection, `skillrouter`, `skillctl`, `connect`, `migrate`, `check-updates`, and live MCP clients). |
+| **macOS** | `arm64`, `amd64` | `skillrouter_darwin_<arch>.tar.gz` | **Fully Tested + CI Verified** | Tested end-to-end on real macOS environments (`install.sh` including Rosetta 2 Apple Silicon detection, `skillrouter`, `skillctl`, `connect`, `migrate`, `check-updates`, `schedule-updates`, and live MCP clients) and verified continuously on `macos-latest` in GitHub Actions CI. |
 | **Linux** | `amd64`, `arm64` | `skillrouter_linux_<arch>.tar.gz` | **CI Verified (Prebuilt)** | Full Go (`go test -race ./...`, `go vet ./...`) and Python 3.12 (`unittest`) suites pass on `ubuntu-latest` in GitHub Actions CI, and the `linux/amd64` binary is smoke-checked during releases. Real-world feedback across Linux distros is welcome. |
 | **Windows** | `amd64` | `skillrouter_windows_amd64.zip` | **Cross-Compiled (Prebuilt)** | Cross-compiled in CI with `skillrouter.exe` + `skillctl.py` + SHA-256 checksums. Not yet exhaustively field-tested across all Windows MCP clients—bug reports and testing feedback from Windows users are very welcome. |
 
@@ -573,7 +613,7 @@ SkillRouter is designed around **fail-closed defaults** and **zero blind deletio
    - `install_skill` defaults to `dry_run: true` (requiring explicit `dry_run: false` after user confirmation) and accepts only `https://github.com/...` URLs (no credentials, query strings, fragments, `git@`, `ext::`, or `..`) or validated local directories.
    - `skillctl check-updates` and `skillctl update` validate `repo_url` from `skills.lock.json` strictly (`https://` only for remote URLs; rejects leading `-`, whitespace/control chars, `ext::`, `git::`, `ssh://`, `http://`, `file://`), always pass `--` before the URL, and enforce `--no-recurse-submodules`, `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `submodule.recurse=false`, `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1`, and execution timeouts (`check-updates` also uses `--no-checkout`).
    - `skillctl remove` refuses to delete the library root (`.` or any path equal to/outside `root.resolve()`), and `create_backup_snapshot` / `skillctl backups restore` reject unsafe snapshot names, path traversal (`..`), root paths (`.`), and escaping symlinks.
-4. **Verified downloads (`install.sh`):** Mandatory SHA-256 verification against `checksums.txt` fails closed immediately on mismatch or missing entries (never falls back silently on tampering).
+4. **Verified downloads (`install.sh`) & credential transport:** Mandatory SHA-256 verification against `checksums.txt` fails closed immediately on mismatch or missing entries (never falls back silently on tampering), prebuilt release installs pair `skillrouter` strictly with the `skillctl.py` bundled inside the same release archive, and `embed.OpenAICompatible` refuses to send `SKILLROUTER_EMBEDDING_API_KEY` over unencrypted `http://` to non-local hosts.
 5. **Atomic mutations & off-tree safety nets:**
    - Metadata and config writes use same-directory `mkstemp` + `fsync` + `os.replace`.
    - Pre-mutation snapshots (`$SKILLCTL_STATE_DIR/backups/`), duplicate `.tar.gz` archives (`$SKILLCTL_STATE_DIR/archives/`), and external MCP config backups (`$SKILLCTL_STATE_DIR/external-configs/`) are stored outside the skill library tree with `0700` permissions on the state directory.

@@ -3,16 +3,16 @@
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-tqagxtqagx-sys-skillrouter-bc52c479/badge.svg)](https://www.tensorblock.co/mcp/servers/github-tqagxtqagx-sys-skillrouter-bc52c479)
 
 [![CI](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml)
-[![Release: v0.6.1](https://img.shields.io/badge/Release-v0.6.1-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.6.1)
+[![Release: v0.7.0](https://img.shields.io/badge/Release-v0.7.0-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.7.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platforms-macOS%20tested%20%C2%B7%20Linux%20CI%20%C2%B7%20Windows%20prebuilt-informational.svg)](docs/GUIDE.md#platform-support)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%26%20Linux%20CI%20%C2%B7%20Windows%20prebuilt-informational.svg)](docs/GUIDE.md#platform-support)
 [![SkillRouter MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter/badges/score.svg)](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter)
 
 **Keep large Agent Skill libraries out of recurring prompt context. Retrieve only the skill and lines a task actually needs.**
 
 SkillRouter pairs a **prebuilt sub-millisecond Go MCP server (`skillrouter`)** with a **zero-dependency Python 3.10+ stdlib CLI (`skillctl`)** for safe migration, update inspection, lockfile tracking, and strict health checks across standalone coding agents: **Claude Code, Codex, Cursor, Gemini CLI, Antigravity, OpenCode, Copilot, and Pi**.
 
-> **Platform status (transparent):** Fully tested end-to-end on **macOS** (`arm64`, `amd64`). Prebuilt static binaries are published for **Linux** (`amd64`, `arm64`, test suite verified in GitHub Actions CI) and **Windows** (`amd64`, cross-compiled in CI). Feedback and real-world reports from Linux and Windows users are very welcome — see [Platform Support](docs/GUIDE.md#platform-support).
+> **Platform status (transparent):** Tested end-to-end on **macOS** (`arm64`, `amd64`) and verified continuously on both **`macos-latest` and `ubuntu-latest` in GitHub Actions CI**. Prebuilt static binaries are published for **macOS**, **Linux** (`amd64`, `arm64`), and **Windows** (`amd64`, cross-compiled in CI). Feedback and real-world reports from Linux and Windows users are very welcome — see [Platform Support](docs/GUIDE.md#platform-support).
 
 > **Looking for the full manual?** Read the **[Complete SkillRouter & `skillctl` Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** for every MCP tool, every CLI command, weekly update workflows, `--auto-ingest` safety rules, hybrid semantic search, benchmarks, and troubleshooting.
 
@@ -83,11 +83,11 @@ Without SkillRouter (Native Discovery)        With SkillRouter (Progressive Disc
 
 ## Key Features
 
-- **Zero-Go verified install:** Static `CGO_ENABLED=0` binaries with mandatory SHA-256 checksum verification via [`install.sh`](install.sh).
-- **Sub-millisecond local retrieval:** BM25F scoring with Unicode/Arabic normalization, calibrated abstention on vague queries, multi-skill diversity reranking, and optional OpenAI-compatible [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search).
-- **Safe smart migration (`skillctl migrate`):** Always protects `.system` / built-in dirs, archives identical duplicates to verified `.tar.gz` before removing legacy copies, and never auto-deletes conflicts (`skip`, `keep-both`, or `ask`).
-- **Direct MCP installs & opt-in auto-ingest:** Install validated skills from GitHub or local folders via `install_skill` (`dry_run` defaults to `true` for safe preview; pass `dry_run: false` after explicit user confirmation) with instant reload, or enable the opt-in [`--auto-ingest` watcher](docs/GUIDE.md#optional-auto-ingest-watcher) with `.tar.gz` backups and strict symlink/bootstrap protection.
-- **Safe read-only update checks (`skillctl check-updates`):** Fast `git ls-remote` pre-check, subpath-scoped commit/file/`SKILL.md` diffs, local conflict detection, and human-approved atomic updates via `skillctl update`.
+- **Zero-Go verified install:** Static `CGO_ENABLED=0` binaries with mandatory SHA-256 checksum verification via [`install.sh`](install.sh), pairing each release binary with the matching `skillctl.py` bundled inside the same release archive.
+- **Sub-millisecond local retrieval:** BM25F scoring with Unicode/Arabic normalization, calibrated abstention on vague queries, multi-skill diversity reranking, and optional OpenAI-compatible [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search) (refusing to send `SKILLROUTER_EMBEDDING_API_KEY` over unencrypted remote `http://`).
+- **Safe smart migration (`skillctl migrate`):** Always protects `.system` / built-in dirs, preserves legitimate `https://github.com/...` `.git` provenance in `skills.lock.json`, archives identical duplicates to verified `.tar.gz` before removing legacy copies, and never auto-deletes conflicts (`skip`, `keep-both`, or `ask`).
+- **Direct MCP installs & opt-in auto-ingest:** Install validated skills from GitHub (repo, `/tree/...`, or `/blob/.../SKILL.md` URLs) or local folders via `install_skill` (`dry_run` defaults to `true` for safe preview; pass `dry_run: false` after explicit user confirmation) with instant reload, or enable the opt-in [`--auto-ingest` watcher](docs/GUIDE.md#optional-auto-ingest-watcher) across all 10 standard native agent folders with `.tar.gz` backups and strict symlink/bootstrap protection.
+- **Real weekly read-only update checks (`check_updates` MCP tool + `skillctl check-updates` + `schedule-updates`):** Fast `git ls-remote` pre-check, subpath-scoped commit/file/`SKILL.md` diffs, local conflict detection, automatic 7-day due tracking in `health()` (`last_update_check_at` / `updates_check_due`), optional read-only weekly scheduling (`skillctl schedule-updates`), and human-approved atomic updates via `skillctl update`.
 - **Strict auditing & off-tree backups:** `skillctl doctor --strict` catches frontmatter errors, shadowed names, broken relative links, dangling symlinks, clutter, >25 MB assets, and metadata drift; pre-mutation snapshots are saved automatically under `~/.local/state/skillctl/`.
 
 ---
@@ -223,7 +223,7 @@ Test immediately against the two bundled sample skills ([`examples/api-design`](
 
 ### Glama MCP Directory
 
-SkillRouter is listed on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter), where you can browse its 6 MCP tools, inspect its quality and maintenance score, or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector) before installing:
+SkillRouter is listed on the [Glama MCP Server Directory](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter), where you can browse its 7 MCP tools, inspect its quality and maintenance score, or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector) before installing:
 
 [![SkillRouter MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter/badges/card.svg)](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter)
 
@@ -233,7 +233,7 @@ SkillRouter is listed on the [Glama MCP Server Directory](https://glama.ai/mcp/s
 
 | Guide | What's Inside |
 | --- | --- |
-| **[Complete Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** | Full architecture, all 6 [MCP tools](docs/GUIDE.md#mcp-tools-reference), all [`skillctl` commands](docs/GUIDE.md#skillctl-cli-reference), [weekly update workflow](docs/GUIDE.md#safe-weekly-update-workflow), [`--auto-ingest` rules](docs/GUIDE.md#optional-auto-ingest-watcher), [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search), [platform support](docs/GUIDE.md#platform-support), [security model](docs/GUIDE.md#security-model), [benchmarks & tests](docs/GUIDE.md#benchmarks-and-testing), and [troubleshooting](docs/GUIDE.md#troubleshooting). |
+| **[Complete Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** | Full architecture, all 7 [MCP tools](docs/GUIDE.md#mcp-tools-reference), all [`skillctl` commands](docs/GUIDE.md#skillctl-cli-reference), [weekly update workflow](docs/GUIDE.md#safe-weekly-update-workflow), [`--auto-ingest` rules](docs/GUIDE.md#optional-auto-ingest-watcher), [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search), [platform support](docs/GUIDE.md#platform-support), [security model](docs/GUIDE.md#security-model), [benchmarks & tests](docs/GUIDE.md#benchmarks-and-testing), and [troubleshooting](docs/GUIDE.md#troubleshooting). |
 | **[AI Setup Skill (`SKILL.md`)](SKILL.md)** | Step-by-step automated installation, migration, and verification protocol for coding agents. |
 | **[Retrieval Eval (`eval/README.md`)](eval/README.md)** | Harness-agnostic evaluation corpus, protected holdout design, and lexical baseline metrics. |
 

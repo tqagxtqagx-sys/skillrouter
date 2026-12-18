@@ -244,10 +244,15 @@ install_from_go_source() {
 
 install_skillctl() {
   SKILLCTL_SRC=""
-  if [ -f "$SCRIPT_DIR/tools/skillctl.py" ]; then
+  if [ "$INSTALL_MODE" = "prebuilt" ]; then
+    if [ -f "$TMP_DIR/extract/skillctl.py" ]; then
+      SKILLCTL_SRC="$TMP_DIR/extract/skillctl.py"
+    else
+      echo "note: skillctl.py not bundled inside release archive; skipped installing skillctl CLI to avoid version mismatch with local checkout." >&2
+      return 0
+    fi
+  elif [ -f "$SCRIPT_DIR/tools/skillctl.py" ]; then
     SKILLCTL_SRC="$SCRIPT_DIR/tools/skillctl.py"
-  elif [ -f "$TMP_DIR/extract/skillctl.py" ]; then
-    SKILLCTL_SRC="$TMP_DIR/extract/skillctl.py"
   fi
 
   if [ -z "$SKILLCTL_SRC" ]; then
@@ -263,9 +268,15 @@ install_skillctl() {
 }
 
 INSTALLED=0
+INSTALL_MODE=""
 if [ "$FROM_SOURCE" -eq 0 ]; then
   if install_from_prebuilt; then
     INSTALLED=1
+    INSTALL_MODE="prebuilt"
+  elif [ "$VERSION" != "latest" ]; then
+    echo "error: could not download requested release '${VERSION}' for ${OS}/${ARCH} from ${REPO}; refusing to fall back to a different local checkout." >&2
+    echo "hint: verify the release tag at https://github.com/${REPO}/releases or pass --from-source to build your local checkout." >&2
+    exit 1
   else
     echo "note: prebuilt release unavailable for ${OS}/${ARCH} (${VERSION}); trying local Go build fallback..." >&2
   fi
@@ -274,6 +285,7 @@ fi
 if [ "$INSTALLED" -eq 0 ]; then
   if install_from_go_source; then
     INSTALLED=1
+    INSTALL_MODE="source"
   else
     echo "error: could not download prebuilt binary for ${OS}/${ARCH} from ${REPO} and local Go build fallback is unavailable." >&2
     echo "hint: publish/check GitHub Releases on https://github.com/${REPO}/releases or install Go 1.25+ and run from a cloned checkout." >&2

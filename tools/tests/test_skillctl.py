@@ -723,17 +723,21 @@ class SkillCtlUnitTests(unittest.TestCase):
             rel_dir = base / "releases" / "latest" / "download"
             rel_dir.mkdir(parents=True)
 
-            # Create a mock prebuilt binary inside skillrouter_linux_amd64.tar.gz
+            # Create a mock prebuilt binary + bundled skillctl.py inside skillrouter_linux_amd64.tar.gz
             stage = base / "stage"
             stage.mkdir()
             fake_bin = stage / "skillrouter"
             fake_bin.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
+            fake_skillctl = stage / "skillctl.py"
+            fake_skillctl.write_text("#!/usr/bin/env python3\n# BUNDLED_ARCHIVE_SKILLCTL_0_5_0\n", encoding="utf-8")
+            fake_skillctl.chmod(0o755)
 
             asset_name = "skillrouter_linux_amd64.tar.gz"
             asset_path = rel_dir / asset_name
             with tarfile.open(asset_path, "w:gz") as tf:
                 tf.add(fake_bin, arcname="skillrouter")
+                tf.add(fake_skillctl, arcname="skillctl.py")
 
             good_sha = skillctl.compute_file_sha256(asset_path)
             sums_path = rel_dir / "checksums.txt"
@@ -756,10 +760,60 @@ class SkillCtlUnitTests(unittest.TestCase):
             self.assertTrue((bin_out / "skillrouter").is_file())
             self.assertTrue((bin_out / "skillctl").is_file())
             self.assertTrue(os.access(bin_out / "skillctl", os.X_OK))
+            # Prebuilt release install MUST use the skillctl.py bundled inside the release archive, not local tools/skillctl.py
+            self.assertIn("BUNDLED_ARCHIVE_SKILLCTL_0_5_0", (bin_out / "skillctl").read_text(encoding="utf-8"))
             self.assertIn("Installed prebuilt SkillRouter", res_ok.stdout)
             self.assertIn("Installed skillctl CLI", res_ok.stdout)
             self.assertIn("version 0.5.0", res_ok.stdout)
             self.assertIn("skillctl connect --client auto --dry-run", res_ok.stdout)
+
+            # Explicit --version install MUST install the matching release archive's skillctl.py
+            v_rel_dir = base / "releases" / "download" / "v0.6.1"
+            v_rel_dir.mkdir(parents=True)
+            fake_bin_v = stage / "skillrouter_v"
+            fake_bin_v.write_text("#!/usr/bin/env sh\necho 0.6.1\n", encoding="utf-8")
+            fake_bin_v.chmod(0o755)
+            fake_skillctl_v = stage / "skillctl_v.py"
+            fake_skillctl_v.write_text("#!/usr/bin/env python3\n# BUNDLED_ARCHIVE_SKILLCTL_0_6_1\n", encoding="utf-8")
+            fake_skillctl_v.chmod(0o755)
+            v_asset_path = v_rel_dir / asset_name
+            with tarfile.open(v_asset_path, "w:gz") as tf:
+                tf.add(fake_bin_v, arcname="skillrouter")
+                tf.add(fake_skillctl_v, arcname="skillctl.py")
+            v_sha = skillctl.compute_file_sha256(v_asset_path)
+            (v_rel_dir / "checksums.txt").write_text(f"{v_sha}  {asset_name}\n", encoding="utf-8")
+
+            bin_ver = base / "bin_ver"
+            res_ver = subprocess.run(
+                ["sh", str(installer), "--version", "v0.6.1", "--bin-dir", str(bin_ver)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_ver.returncode, 0, msg=res_ver.stderr)
+            self.assertIn("version 0.6.1", res_ver.stdout)
+            self.assertIn("BUNDLED_ARCHIVE_SKILLCTL_0_6_1", (bin_ver / "skillctl").read_text(encoding="utf-8"))
+
+            # Archive without bundled skillctl.py MUST NOT mix in unrelated local tools/skillctl.py
+            v_no_ctl_dir = base / "releases" / "download" / "v0.4.0"
+            v_no_ctl_dir.mkdir(parents=True)
+            v_no_ctl_asset = v_no_ctl_dir / asset_name
+            with tarfile.open(v_no_ctl_asset, "w:gz") as tf:
+                tf.add(fake_bin, arcname="skillrouter")
+            (v_no_ctl_dir / "checksums.txt").write_text(
+                f"{skillctl.compute_file_sha256(v_no_ctl_asset)}  {asset_name}\n",
+                encoding="utf-8",
+            )
+            bin_no_ctl = base / "bin_no_ctl"
+            res_no_ctl = subprocess.run(
+                ["sh", str(installer), "--version", "v0.4.0", "--bin-dir", str(bin_no_ctl)],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(res_no_ctl.returncode, 0, msg=res_no_ctl.stderr)
+            self.assertTrue((bin_no_ctl / "skillrouter").is_file())
+            self.assertFalse((bin_no_ctl / "skillctl").exists())
 
             # Tamper with checksums.txt -> installer MUST abort and NOT install binary or skillctl
             sums_path.write_text(f"{'0' * 64}  {asset_name}\n", encoding="utf-8")
@@ -1688,11 +1742,14 @@ class SkillCtlUnitTests(unittest.TestCase):
                 self.assertEqual(rc_err, 1)
                 self.assertIn("no GitHub repo_url recorded", err_buf.getvalue())
 
-                # 4. Library and state directory must be 100% untouched (strictly read-only)
+                # 4. Library must be 100% untouched; state_dir records only update_check_state.json (no backups/archives)
                 after_digest, after_files = _snapshot_library()
                 self.assertEqual(after_digest, before_digest)
                 self.assertEqual(after_files, before_files)
-                self.assertFalse(state_dir.exists())
+                self.assertEqual(
+                    sorted(p.name for p in state_dir.iterdir()),
+                    [skillctl.UPDATE_CHECK_STATE_FILENAME],
+                )
             finally:
                 if old_state is None:
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
@@ -1820,10 +1877,13 @@ class SkillCtlUnitTests(unittest.TestCase):
                 self.assertIn("History note:", human_txt)
                 self.assertIn("Local conflict:", human_txt)
 
-                # Confirm strictly read-only
+                # Confirm library strictly read-only; state_dir contains only update_check_state.json
                 self.assertEqual((lib / "skills.lock.json").read_bytes(), lock_before)
                 self.assertEqual((lib / "conflict-skill" / "SKILL.md").read_bytes(), local_before)
-                self.assertFalse(state_dir.exists())
+                self.assertEqual(
+                    sorted(p.name for p in state_dir.iterdir()),
+                    [skillctl.UPDATE_CHECK_STATE_FILENAME],
+                )
             finally:
                 if old_state is None:
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
@@ -2124,6 +2184,248 @@ class SkillCtlUnitTests(unittest.TestCase):
                 self.assertIn("# Alpha v1", (lib / "alpha" / "SKILL.md").read_text(encoding="utf-8"))
                 snaps_after_res = sorted(p.name for p in broot.iterdir() if p.is_dir())
                 self.assertTrue(any("pre-restore" in name for name in snaps_after_res))
+
+    def test_parse_github_source_blob_urls_and_security(self) -> None:
+        valid_cases = [
+            (
+                "https://github.com/example-org/agent-skills/blob/main/skills/my-skill/SKILL.md",
+                ("https://github.com/example-org/agent-skills.git", "main", "skills/my-skill", None),
+            ),
+            (
+                "https://github.com/example-org/agent-skills/blob/main/skills/my-skill/skill.md",
+                ("https://github.com/example-org/agent-skills.git", "main", "skills/my-skill", None),
+            ),
+            (
+                "https://github.com/example-org/agent-skills/blob/main/skills/my-skill",
+                ("https://github.com/example-org/agent-skills.git", "main", "skills/my-skill", None),
+            ),
+            (
+                "https://github.com/example-org/agent-skills/blob/main/SKILL.md",
+                ("https://github.com/example-org/agent-skills.git", "main", None, None),
+            ),
+            (
+                "https://github.com/example-org/agent-skills/blob/release-1.0",
+                ("https://github.com/example-org/agent-skills.git", "release-1.0", None, None),
+            ),
+            (
+                "https://github.com/example-org/agent-skills/tree/main/skills/my-skill",
+                ("https://github.com/example-org/agent-skills.git", "main", "skills/my-skill", None),
+            ),
+            (
+                "example-org/agent-skills@my-skill",
+                ("https://github.com/example-org/agent-skills.git", None, None, "my-skill"),
+            ),
+        ]
+        for raw, expected in valid_cases:
+            self.assertEqual(skillctl.parse_github_source(raw), expected, msg=raw)
+
+        invalid_cases = [
+            "https://github.com/org/repo/blob/main/skills/../secret/SKILL.md",
+            "https://github.com/org/repo/blob/main/%2e%2e/secret/SKILL.md",
+            "https://github.com/org/repo/tree/main/../../etc",
+            "http://github.com/org/repo/blob/main/skills/my-skill/SKILL.md",
+            "https://evil.example/org/repo/blob/main/skills/my-skill/SKILL.md",
+            "file:///tmp/repo",
+            "ssh://git@github.com/org/repo.git",
+            "git@github.com:org/repo.git",
+            "ext::sh -c id",
+            "--upload-pack=evil",
+            "org/repo/../escape",
+        ]
+        for bad in invalid_cases:
+            with self.assertRaises(ValueError, msg=bad):
+                skillctl.parse_github_source(bad)
+
+    def test_migrate_preserves_github_git_provenance(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "SkillLibrary"
+            src_root = base / "home" / ".claude" / "skills"
+            src_root.mkdir(parents=True)
+
+            # 1. Legitimate .git repo pointing to https://github.com/example-org/gh-skill.git
+            gh_skill_dir = src_root / "gh-skill"
+            write_skill(gh_skill_dir, "gh-skill", "GitHub cloned skill", "# GH Skill\n")
+            subprocess.run(["git", "-C", str(gh_skill_dir), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(gh_skill_dir), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(gh_skill_dir), "config", "user.email", "tester@example.com"], check=True)
+            subprocess.run(
+                ["git", "-C", str(gh_skill_dir), "remote", "add", "origin", "https://github.com/example-org/gh-skill"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(gh_skill_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(gh_skill_dir), "commit", "-m", "initial"], check=True, capture_output=True)
+            gh_sha = subprocess.run(
+                ["git", "-C", str(gh_skill_dir), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+            # 2. .git repo with non-https / non-github origin MUST fall back safely to source_type='migrated'
+            bad_origin_dir = src_root / "http-origin-skill"
+            write_skill(bad_origin_dir, "http-origin-skill", "Insecure origin", "# Bad Origin\n")
+            subprocess.run(["git", "-C", str(bad_origin_dir), "init", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(bad_origin_dir), "config", "user.name", "tester"], check=True)
+            subprocess.run(["git", "-C", str(bad_origin_dir), "config", "user.email", "tester@example.com"], check=True)
+            subprocess.run(
+                ["git", "-C", str(bad_origin_dir), "remote", "add", "origin", "http://github.com/example-org/insecure.git"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(bad_origin_dir), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(bad_origin_dir), "commit", "-m", "initial"], check=True, capture_output=True)
+
+            with mock.patch.dict(os.environ, {"SKILLCTL_STATE_DIR": str(state_dir)}, clear=False):
+                self.assertEqual(skillctl.main(["init", "--library", str(lib)]), 0)
+                out_buf = io.StringIO()
+                with redirect_stdout(out_buf):
+                    rc = skillctl.main(
+                        [
+                            "--root",
+                            str(lib),
+                            "migrate",
+                            "--apply",
+                            "--source",
+                            str(src_root),
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0, msg=out_buf.getvalue())
+                lock = json.loads((lib / "skills.lock.json").read_text(encoding="utf-8"))
+
+                gh_meta = lock["skills"]["gh-skill"]
+                self.assertEqual(gh_meta["source_type"], "github")
+                self.assertEqual(gh_meta["repo_url"], "https://github.com/example-org/gh-skill.git")
+                self.assertEqual(gh_meta["branch"], "main")
+                self.assertEqual(gh_meta["commit_sha"], gh_sha)
+                self.assertFalse((lib / "gh-skill" / ".git").exists())
+
+                bad_meta = lock["skills"]["http-origin-skill"]
+                self.assertEqual(bad_meta["source_type"], "migrated")
+                self.assertIsNone(bad_meta["repo_url"])
+                self.assertIsNone(bad_meta["commit_sha"])
+                self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
+
+    def test_update_check_state_and_schedule_updates_macos_and_linux(self) -> None:
+        import datetime as dt
+        import plistlib
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "SkillLibrary"
+            fake_launch_agents = base / "LaunchAgents"
+            lib.mkdir()
+            write_skill(lib / "local-only", "local-only", "Local skill", "# Local\n")
+
+            with mock.patch.dict(os.environ, {"SKILLCTL_STATE_DIR": str(state_dir)}, clear=False):
+                skillctl.sync_metadata_files(lib, take_backup=False)
+
+                # Before check-updates, library is due for update check.
+                last_before, due_before = skillctl.get_library_update_check_status(lib)
+                self.assertIsNone(last_before)
+                self.assertTrue(due_before)
+
+                # Run check-updates --json --output <report> -> records state & writes report atomically.
+                report_out = state_dir / "weekly-updates-report.json"
+                chk_buf = io.StringIO()
+                with redirect_stdout(chk_buf):
+                    rc_chk = skillctl.main(
+                        ["--root", str(lib), "check-updates", "--json", "--output", str(report_out)]
+                    )
+                self.assertEqual(rc_chk, 0)
+                self.assertTrue((state_dir / "update_check_state.json").is_file())
+                self.assertTrue(report_out.is_file())
+                report_saved = json.loads(report_out.read_text(encoding="utf-8"))
+                self.assertTrue(report_saved["read_only"])
+
+                last_after, due_after = skillctl.get_library_update_check_status(lib)
+                self.assertIsNotNone(last_after)
+                self.assertFalse(due_after)
+
+                future_now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=8)
+                _, due_future = skillctl.get_library_update_check_status(lib, now=future_now)
+                self.assertTrue(due_future)
+
+                # macOS LaunchAgent lifecycle (--status -> --enable -> --status -> --disable)
+                launchctl_calls: list[list[str]] = []
+
+                def _fake_launchctl(cmd, *args, **kwargs):
+                    launchctl_calls.append(list(cmd))
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+                with (
+                    mock.patch.object(skillctl.sys, "platform", "darwin"),
+                    mock.patch.object(skillctl, "_launch_agents_dir", return_value=fake_launch_agents),
+                    mock.patch.object(skillctl.subprocess, "run", side_effect=_fake_launchctl),
+                ):
+                    st1_buf = io.StringIO()
+                    with redirect_stdout(st1_buf):
+                        self.assertEqual(
+                            skillctl.main(["--root", str(lib), "schedule-updates", "--status", "--json"]),
+                            0,
+                        )
+                    st1 = json.loads(st1_buf.getvalue())
+                    self.assertEqual(st1["platform"], "darwin")
+                    self.assertFalse(st1["enabled"])
+                    self.assertTrue(st1["read_only"])
+                    self.assertFalse(st1["auto_update"])
+                    self.assertEqual(st1["last_update_check_at"], last_after)
+                    self.assertFalse(st1["updates_check_due"])
+
+                    en_buf = io.StringIO()
+                    with redirect_stdout(en_buf):
+                        self.assertEqual(
+                            skillctl.main(
+                                ["--root", str(lib), "schedule-updates", "--enable", "--weekday", "1", "--hour", "10", "--json"]
+                            ),
+                            0,
+                        )
+                    en = json.loads(en_buf.getvalue())
+                    self.assertTrue(en["enabled"])
+                    self.assertTrue(en["launchctl_loaded"])
+                    plist_path = Path(en["plist_path"])
+                    self.assertTrue(plist_path.is_file())
+                    plist_obj = plistlib.loads(plist_path.read_bytes())
+                    self.assertEqual(plist_obj["Label"], skillctl.LAUNCHD_UPDATES_LABEL)
+                    self.assertFalse(plist_obj["RunAtLoad"])
+                    self.assertIn("check-updates", plist_obj["ProgramArguments"])
+                    self.assertIn("--json", plist_obj["ProgramArguments"])
+                    self.assertIn(str(report_out), plist_obj["ProgramArguments"])
+                    self.assertNotIn("update", plist_obj["ProgramArguments"])
+
+                    dis_buf = io.StringIO()
+                    with redirect_stdout(dis_buf):
+                        self.assertEqual(
+                            skillctl.main(["--root", str(lib), "schedule-updates", "--disable", "--json"]),
+                            0,
+                        )
+                    dis = json.loads(dis_buf.getvalue())
+                    self.assertFalse(dis["enabled"])
+                    self.assertTrue(dis["removed"])
+                    self.assertFalse(plist_path.exists())
+                    self.assertTrue(any("bootstrap" in c for c in launchctl_calls))
+                    self.assertTrue(any("bootout" in c for c in launchctl_calls))
+
+                # Linux prints ready-to-use crontab line (read-only check-updates only)
+                with mock.patch.object(skillctl.sys, "platform", "linux"):
+                    lin_buf = io.StringIO()
+                    with redirect_stdout(lin_buf):
+                        self.assertEqual(
+                            skillctl.main(["--root", str(lib), "schedule-updates", "--status", "--json"]),
+                            0,
+                        )
+                    lin = json.loads(lin_buf.getvalue())
+                    self.assertEqual(lin["platform"], "linux")
+                    self.assertTrue(lin["read_only"])
+                    self.assertFalse(lin["auto_update"])
+                    self.assertIn("check-updates", lin["crontab_line"])
+                    self.assertIn("weekly-updates-report.json", lin["crontab_line"])
+                    self.assertNotIn(" update ", lin["crontab_line"])
 
 
 if __name__ == "__main__":

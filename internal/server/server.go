@@ -13,7 +13,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-var Version = "0.6.1"
+var Version = "0.7.0"
 
 const defaultStatTTL = 2 * time.Second
 
@@ -21,7 +21,8 @@ const Instructions = `SkillRouter provides a near-zero-token Progressive Disclos
 1. Call search_skills with concise task intent keywords in the user's language (English, Arabic, or domain/tool terms; returns compact 1-line summaries).
 2. Call read_skill for the single chosen skill (loads SKILL.md instructions only, plus compact resource counts/directories).
 3. Call read_resource only when a specific referenced file or directory listing (path="." or "references/") is needed; use start_line/end_line for large files.
-4. When the user explicitly asks to install or add a new skill (from GitHub or a local path), call install_skill to preview first (dry_run defaults to true); pass dry_run=false only after explicit user confirmation so the skill is validated and stored in the central SkillLibrary instead of native agent directories.`
+4. When the user explicitly asks to install or add a new skill (from GitHub or a local path), call install_skill to preview first (dry_run defaults to true); pass dry_run=false only after explicit user confirmation so the skill is validated and stored in the central SkillLibrary instead of native agent directories.
+5. When health() reports updates_check_due=true (or when asked to check for skill updates), notify the user and offer to run the read-only check_updates tool; always summarize changed commits, files, SKILL.md diffs, and local conflicts and wait for explicit user approval before recommending or running skillctl update.`
 
 const findSkillsURI = "skillrouter://find-skills"
 
@@ -39,6 +40,7 @@ type Engine struct {
 	refreshSF   singleflight.Group
 	statTTL     time.Duration
 	lastChecked time.Time
+	nowFunc     func() time.Time
 	roots       []string
 	maxBytes    int64
 	embedder    search.Embedder
@@ -178,17 +180,19 @@ type readResourceOutput struct {
 }
 
 type healthOutput struct {
-	Status           string              `json:"status"`
-	Skills           int                 `json:"skills"`
-	Roots            []string            `json:"roots"`
-	Stale            bool                `json:"stale"`
-	SearchMode       string              `json:"search_mode"`
-	EmbeddingBackend string              `json:"embedding_backend,omitempty"`
-	SemanticError    string              `json:"semantic_error,omitempty"`
-	DriftError       string              `json:"drift_error,omitempty"`
-	Shadowed         map[string][]string `json:"shadowed,omitempty"`
-	InvalidCount     int                 `json:"invalid_count,omitempty"`
-	InvalidSkills    map[string]string   `json:"invalid_skills,omitempty"`
+	Status            string              `json:"status"`
+	Skills            int                 `json:"skills"`
+	Roots             []string            `json:"roots"`
+	Stale             bool                `json:"stale"`
+	SearchMode        string              `json:"search_mode"`
+	EmbeddingBackend  string              `json:"embedding_backend,omitempty"`
+	SemanticError     string              `json:"semantic_error,omitempty"`
+	DriftError        string              `json:"drift_error,omitempty"`
+	Shadowed          map[string][]string `json:"shadowed,omitempty"`
+	InvalidCount      int                 `json:"invalid_count,omitempty"`
+	InvalidSkills     map[string]string   `json:"invalid_skills,omitempty"`
+	LastUpdateCheckAt string              `json:"last_update_check_at,omitempty"`
+	UpdatesCheckDue   bool                `json:"updates_check_due"`
 }
 
 type reindexOutput struct {
@@ -229,6 +233,91 @@ type installSkillOutput struct {
 	Message     string                `json:"message,omitempty"`
 }
 
+type checkUpdatesInput struct {
+	Names []string `json:"names,omitempty" jsonschema:"Optional list of specific GitHub-tracked skill names to check (omit to check all GitHub-tracked skills)"`
+}
+
+type updateCommitEntry struct {
+	SHA      string `json:"sha"`
+	ShortSHA string `json:"short_sha"`
+	Date     string `json:"date"`
+	Subject  string `json:"subject"`
+}
+
+type updateChangedFileEntry struct {
+	Status  string `json:"status"`
+	Path    string `json:"path"`
+	OldPath string `json:"old_path,omitempty"`
+}
+
+type updateDiffStats struct {
+	Added   int `json:"added"`
+	Removed int `json:"removed"`
+}
+
+type updateSkillEntry struct {
+	Name                  string                   `json:"name"`
+	Path                  string                   `json:"path"`
+	Source                string                   `json:"source"`
+	RepoURL               string                   `json:"repo_url"`
+	Branch                string                   `json:"branch,omitempty"`
+	Subpath               string                   `json:"subpath,omitempty"`
+	OldSHA                string                   `json:"old_sha,omitempty"`
+	LatestSHA             string                   `json:"latest_sha"`
+	HistoryStatus         string                   `json:"history_status"`
+	HistoryNote           string                   `json:"history_note,omitempty"`
+	UpstreamMissing       bool                     `json:"upstream_missing,omitempty"`
+	LocalConflict         bool                     `json:"local_conflict"`
+	LocalConflictReason   string                   `json:"local_conflict_reason,omitempty"`
+	CommitCount           *int                     `json:"commit_count,omitempty"`
+	CommitsTruncated      bool                     `json:"commits_truncated,omitempty"`
+	Commits               []updateCommitEntry      `json:"commits,omitempty"`
+	ChangedFilesCount     int                      `json:"changed_files_count"`
+	ChangedFilesTruncated bool                     `json:"changed_files_truncated,omitempty"`
+	ChangedFiles          []updateChangedFileEntry `json:"changed_files,omitempty"`
+	SkillMDChanged        bool                     `json:"skill_md_changed"`
+	SkillMDDiffStats      updateDiffStats          `json:"skill_md_diff_stats"`
+	SkillMDDiffTruncated  bool                     `json:"skill_md_diff_truncated,omitempty"`
+	SkillMDDiffSnippet    string                   `json:"skill_md_diff_snippet,omitempty"`
+}
+
+type upToDateSkillEntry struct {
+	Name                      string `json:"name"`
+	RepoURL                   string `json:"repo_url"`
+	Branch                    string `json:"branch,omitempty"`
+	Subpath                   string `json:"subpath,omitempty"`
+	OldSHA                    string `json:"old_sha,omitempty"`
+	LatestSHA                 string `json:"latest_sha"`
+	RepoChangedOutsideSubpath bool   `json:"repo_changed_outside_subpath,omitempty"`
+	LocalConflict             bool   `json:"local_conflict"`
+	LocalConflictReason       string `json:"local_conflict_reason,omitempty"`
+}
+
+type updateErrorEntry struct {
+	RepoURL string   `json:"repo_url"`
+	Branch  string   `json:"branch,omitempty"`
+	Skills  []string `json:"skills"`
+	Error   string   `json:"error"`
+}
+
+type checkUpdatesOutput struct {
+	Status              string               `json:"status"`
+	ReadOnly            bool                 `json:"read_only"`
+	LibraryRoot         string               `json:"library_root"`
+	CheckedAt           string               `json:"checked_at"`
+	CheckedSkills       int                  `json:"checked_skills"`
+	CheckedRepos        int                  `json:"checked_repos"`
+	ReposUnchanged      int                  `json:"repos_unchanged"`
+	ReposChanged        int                  `json:"repos_changed"`
+	UpdatesAvailable    int                  `json:"updates_available"`
+	UpToDateCount       int                  `json:"up_to_date_count"`
+	LocalConflictsCount int                  `json:"local_conflicts_count"`
+	ErrorCount          int                  `json:"error_count"`
+	Updates             []updateSkillEntry   `json:"updates"`
+	UpToDate            []upToDateSkillEntry `json:"up_to_date"`
+	Errors              []updateErrorEntry   `json:"errors"`
+}
+
 func (e *Engine) MCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "skillrouter", Version: Version}, &mcp.ServerOptions{Instructions: Instructions})
 	s.AddResource(&mcp.Resource{URI: findSkillsURI, Name: "find-skills", Description: "Bootstrap guidance for Progressive Disclosure Agent Skill discovery through SkillRouter.", MIMEType: "text/markdown"}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
@@ -237,9 +326,14 @@ func (e *Engine) MCPServer() *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "search_skills", Description: "Search the Agent Skills catalogue by task intent. Returns top compact 1-line candidates; call read_skill before following any skill instructions."}, e.searchSkills)
 	mcp.AddTool(s, &mcp.Tool{Name: "read_skill", Description: "Load one selected SKILL.md body (Progressive Disclosure: omits subfile lists by default; returns compact resource_count and resource_dirs)."}, e.readSkill)
 	mcp.AddTool(s, &mcp.Tool{Name: "read_resource", Description: "Read a bounded line range of a skill resource (default 200 lines, cap 400 / 32KiB) or list a resource directory (path='.' or 'references/', cap 50)."}, e.readResource)
-	mcp.AddTool(s, &mcp.Tool{Name: "health", Description: "Report catalogue health, search mode, collisions, and whether skills changed on disk since the current index was built."}, e.health)
+	mcp.AddTool(s, &mcp.Tool{Name: "health", Description: "Report catalogue health, search mode, collisions, disk drift, and weekly update-check status (last_update_check_at / updates_check_due)."}, e.health)
 	mcp.AddTool(s, &mcp.Tool{Name: "reindex", Description: "Rescan configured skill roots and rebuild the in-memory retrieval index."}, e.reindex)
 	mcp.AddTool(s, &mcp.Tool{Name: "install_skill", Description: "Validate and install an Agent Skill from GitHub or a local directory into the primary central SkillLibrary (dry_run defaults to true for safe preview; pass dry_run=false explicitly after user confirmation to install, update metadata, and reload index; never overwrites silently)."}, e.installSkill)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "check_updates",
+		Description: "Read-only check for upstream GitHub updates to skills tracked in skills.lock.json. Returns structured changed skills, commits, files, bounded SKILL.md diffs, and local conflicts without modifying any library files.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, e.checkUpdates)
 	return s
 }
 
@@ -411,18 +505,29 @@ func (e *Engine) health(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (
 	if idx.SemanticError() != "" || len(snapshot.Invalid) > 0 || len(snapshot.Shadowed) > 0 {
 		status = "degraded"
 	}
+	primaryRoot := ""
+	if len(e.roots) > 0 {
+		primaryRoot = e.roots[0]
+	}
+	now := time.Now().UTC()
+	if e.nowFunc != nil {
+		now = e.nowFunc().UTC()
+	}
+	lastCheckAt, updatesDue := readUpdateCheckStatus(primaryRoot, now)
 	return nil, healthOutput{
-		Status:           status,
-		Skills:           len(snapshot.Skills),
-		Roots:            append([]string(nil), snapshot.Roots...),
-		Stale:            stale,
-		SearchMode:       mode,
-		EmbeddingBackend: backend,
-		SemanticError:    idx.SemanticError(),
-		DriftError:       driftMessage,
-		Shadowed:         snapshot.Shadowed,
-		InvalidCount:     len(snapshot.Invalid),
-		InvalidSkills:    snapshot.Invalid,
+		Status:            status,
+		Skills:            len(snapshot.Skills),
+		Roots:             append([]string(nil), snapshot.Roots...),
+		Stale:             stale,
+		SearchMode:        mode,
+		EmbeddingBackend:  backend,
+		SemanticError:     idx.SemanticError(),
+		DriftError:        driftMessage,
+		Shadowed:          snapshot.Shadowed,
+		InvalidCount:      len(snapshot.Invalid),
+		InvalidSkills:     snapshot.Invalid,
+		LastUpdateCheckAt: lastCheckAt,
+		UpdatesCheckDue:   updatesDue,
 	}, nil
 }
 
@@ -534,6 +639,52 @@ func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input
 	}
 
 	return nil, out, nil
+}
+
+func (e *Engine) checkUpdates(ctx context.Context, _ *mcp.CallToolRequest, input checkUpdatesInput) (*mcp.CallToolResult, checkUpdatesOutput, error) {
+	if len(e.roots) == 0 {
+		return nil, checkUpdatesOutput{}, fmt.Errorf("no primary skills root configured")
+	}
+	names, err := validateCheckUpdatesNames(input.Names)
+	if err != nil {
+		return nil, checkUpdatesOutput{}, err
+	}
+	cmdPrefix, err := ResolveSkillctl(e.getSkillctlCommand())
+	if err != nil {
+		return nil, checkUpdatesOutput{}, err
+	}
+
+	args := []string{"--root", e.roots[0], "check-updates", "--json"}
+	if len(names) > 0 {
+		args = append(args, "--")
+		args = append(args, names...)
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, checkUpdatesTimeout)
+	defer cancel()
+
+	stdout, stderr, runErr := runSkillctl(runCtx, cmdPrefix, args)
+	if rep, parseErr := parseSkillctlCheckUpdatesJSON(stdout); parseErr == nil {
+		return nil, rep, nil
+	}
+	if runErr != nil {
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(stdout)
+		}
+		if detail == "" {
+			detail = runErr.Error()
+		}
+		return nil, checkUpdatesOutput{}, fmt.Errorf("check_updates failed: %s", detail)
+	}
+	rep, parseErr := parseSkillctlCheckUpdatesJSON(stdout)
+	if parseErr != nil {
+		return nil, checkUpdatesOutput{}, parseErr
+	}
+	return nil, rep, nil
 }
 
 func (e *Engine) isStale() (bool, error) {

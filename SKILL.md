@@ -16,7 +16,7 @@ Follow this exact sequence whenever a user asks you to install SkillRouter from 
 5. **Never auto-resolve conflicts silently.** If two skills share the same name with different content, display them clearly and ask the user whether to skip (`--on-conflict skip`) or preserve both as disambiguated copies (`--on-conflict keep-both`).
 6. **Preview and back up external agent configs before editing.** Prefer `skillctl connect --client auto --dry-run` first, wait for user approval, and then run `--apply` (which automatically calls `backup-config` before modifying any existing file). For any manual edit, run `skillctl backup-config <path>` first.
 7. **Use real expanded paths only.** Never leave placeholder strings like `/ABSOLUTE/PATH/TO/...` in any config file.
-8. **Review updates before applying.** Always run read-only `skillctl check-updates` first, present a concise summary of changes (commits, files, bounded `SKILL.md` diff, local conflicts, or missing history), and wait for the user to choose which skills to update before running `skillctl update <chosen-skills>`.
+8. **Review updates before applying.** When `health()` reports `updates_check_due: true` (or when asked), run the read-only `check_updates` MCP tool or `skillctl check-updates` first, present a concise summary of changes (commits, files, bounded `SKILL.md` diff, local conflicts, or missing history), and wait for the user to choose which skills to update before running `skillctl update <chosen-skills>`.
 
 ---
 
@@ -36,7 +36,7 @@ export SKILL_LIBRARY_ROOT="${SKILL_LIBRARY_ROOT:-$HOME/SkillLibrary}"
 
 ## Step 2: Install `skillrouter` Binary & `skillctl` CLI (`./install.sh`)
 
-Run `./install.sh` to auto-detect OS/architecture, download the latest prebuilt binary from `tqagxtqagx-sys/skillrouter` GitHub Releases, verify its SHA-256 checksum against `checksums.txt`, install `~/.local/bin/skillrouter` (falling back to local `go build` only if a prebuilt asset is unavailable), and automatically copy `tools/skillctl.py` to `~/.local/bin/skillctl` with executable permissions:
+Run `./install.sh` to auto-detect OS/architecture, download the latest prebuilt binary from `tqagxtqagx-sys/skillrouter` GitHub Releases, verify its SHA-256 checksum against `checksums.txt`, install `~/.local/bin/skillrouter` (falling back to local `go build` only when no prebuilt asset exists for `latest`), and install the matching `skillctl.py` bundled inside the same release archive to `~/.local/bin/skillctl` with executable permissions:
 
 ```bash
 chmod +x ./install.sh
@@ -122,13 +122,13 @@ Record and report the exact `.tar.gz` safety archive path printed by `skillctl` 
 "$HOME/.local/bin/skillctl" connect --client auto --apply --root "$SKILL_LIBRARY_ROOT"
 ```
 
-*(Optional opt-in auto-ingest: ask the user if they want `skillrouter` to periodically sweep newly installed skills from native agent folders (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/skills`, `~/.gemini/antigravity/skills`) into `$SKILL_LIBRARY_ROOT` with `.tar.gz` backups while protecting `.system`, `find-skills`, symlinks, and conflicts. If they opt in, pass `--auto-ingest` to `skillctl connect`; re-running without `--auto-ingest` disables it cleanly. To target a single client explicitly, pass `--client claude|codex|cursor|gemini|antigravity`. For T3 Code or another custom harness, use its MCP server registration tool or take a backup with `skillctl backup-config <path>` before manual edits.)*
+*(Optional opt-in auto-ingest: ask the user if they want `skillrouter` to periodically sweep newly installed skills from all 10 native agent folders (`~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills`, `~/.gemini/skills`, `~/.gemini/antigravity/skills`, `~/.config/opencode/skills`, `~/.copilot/skills`, `~/.pi/agent/skills`, `~/.windsurf/skills`) into `$SKILL_LIBRARY_ROOT` with `.tar.gz` backups while protecting `.system`, `find-skills`, symlinks, and conflicts. If they opt in, pass `--auto-ingest` to `skillctl connect`; re-running without `--auto-ingest` disables it cleanly. To target a single client explicitly, pass `--client claude|codex|cursor|gemini|antigravity`. For T3 Code or another custom harness, use its MCP server registration tool or take a backup with `skillctl backup-config <path>` before manual edits.)*
 
-4. **(Ongoing skill installs via MCP):** Once connected, whenever the user asks to install or add a new skill (from GitHub or a local folder), call the `skillrouter.install_skill` MCP tool directly to preview first (`dry_run` defaults to `true` to guard against prompt injection; pass `dry_run: false` only after explicit user confirmation, with `on_conflict: "skip"|"rename"`) so the skill is validated, stored in `$SKILL_LIBRARY_ROOT`, synced into metadata, and indexed immediately instead of being placed into native agent directories.
+4. **(Ongoing skill installs via MCP):** Once connected, whenever the user asks to install or add a new skill (from GitHub repo, `/tree/...`, or `/blob/.../SKILL.md` URL, or a local folder), call the `skillrouter.install_skill` MCP tool directly to preview first (`dry_run` defaults to `true` to guard against prompt injection; pass `dry_run: false` only after explicit user confirmation, with `on_conflict: "skip"|"rename"`) so the skill is validated, stored in `$SKILL_LIBRARY_ROOT`, synced into metadata, and indexed immediately instead of being placed into native agent directories.
 
 5. **(Optional bootstrap):** If the agent harness does not automatically surface MCP server instructions, install only the single tiny bootstrap skill `skills/find-skills` into the harness's native skills directory (for example `~/.gemini/antigravity/skills/find-skills` for Antigravity), or add this short routing rule to the user's global agent instructions (`AGENTS.md` / `CLAUDE.md` / `GEMINI.md`):
 
-> Skip skill lookup for direct questions and simple tasks. When a specialized workflow is needed, call `skillrouter.search_skills` once with concise intent keywords in the user's language (English, Arabic, or domain terms), load at most one clearly matching skill via `read_skill`, and call `read_resource` only for exact referenced files. When explicitly asked to install a new skill, preview with `skillrouter.install_skill` (`dry_run` defaults to `true`) and pass `dry_run: false` only after user confirmation.
+> Skip skill lookup for direct questions and simple tasks. When a specialized workflow is needed, call `skillrouter.search_skills` once with concise intent keywords in the user's language (English, Arabic, or domain terms), load at most one clearly matching skill via `read_skill`, and call `read_resource` only for exact referenced files. When explicitly asked to install a new skill, preview with `skillrouter.install_skill` (`dry_run` defaults to `true`) and pass `dry_run: false` only after user confirmation. When `health()` reports `updates_check_due: true`, notify the user and offer to run read-only `skillrouter.check_updates`.
 
 ---
 
@@ -172,12 +172,15 @@ Report concisely:
 
 ## Ongoing Maintenance: Weekly Skill Update Check (Read-Only)
 
-Use this recommended weekly workflow to track upstream updates for GitHub-installed skills recorded in `skills.lock.json`:
+Use this recommended weekly workflow to track upstream updates for GitHub-installed skills recorded in `skills.lock.json` (including skills migrated with a legitimate `https://github.com/...` `.git` repository):
 
-1. **Run the read-only update check** (modifies 0 files and executes no scripts inside skills; checks all GitHub-tracked skills by default or specific named skills):
+1. **Check due status & run the read-only update check** (`health()` reports `last_update_check_at` and `updates_check_due: true` once 7 days have passed or before the first check; call MCP `check_updates` directly or run the CLI — modifies 0 library files and executes no scripts inside skills):
 
 ```bash
 "$HOME/.local/bin/skillctl" --root "$SKILL_LIBRARY_ROOT" check-updates [--json] [skills...]
+
+# Optional: inspect or configure a read-only weekly report schedule (macOS LaunchAgent / Linux crontab; never runs update)
+"$HOME/.local/bin/skillctl" --root "$SKILL_LIBRARY_ROOT" schedule-updates --status
 ```
 
 2. **Present the summary to the user:** For every skill with changes inside its own `subpath`, summarize:

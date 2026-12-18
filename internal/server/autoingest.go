@@ -21,7 +21,7 @@ const (
 	autoIngestCycleTimeout    = 90 * time.Second
 )
 
-// DefaultAutoIngestRelDirs lists native agent skill directories monitored when --auto-ingest is enabled.
+// DefaultAutoIngestRelDirs lists the 10 native agent skill directories monitored when --auto-ingest is enabled.
 var DefaultAutoIngestRelDirs = []string{
 	".agents/skills",
 	".claude/skills",
@@ -29,6 +29,10 @@ var DefaultAutoIngestRelDirs = []string{
 	".cursor/skills",
 	".gemini/skills",
 	".gemini/antigravity/skills",
+	".config/opencode/skills",
+	".copilot/skills",
+	".pi/agent/skills",
+	".windsurf/skills",
 }
 
 var protectedAutoIngestDirNames = map[string]struct{}{

@@ -1,5 +1,7 @@
 # SkillRouter
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-tqagxtqagx-sys-skillrouter-bc52c479/badge.svg)](https://www.tensorblock.co/mcp/servers/github-tqagxtqagx-sys-skillrouter-bc52c479)
+
 [![CI](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml)
 [![Release: v0.6.1](https://img.shields.io/badge/Release-v0.6.1-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.6.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

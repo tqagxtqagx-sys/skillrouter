@@ -36,9 +36,13 @@ func setCurrentUserOnlyACL(path string, isDir bool) error {
 		inheritance = windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT
 	}
 
+	// FILE_ALL_ACCESS (STANDARD_RIGHTS_REQUIRED | SYNCHRONIZE | 0x1FF) avoids
+	// NTFS splitting GENERIC_ALL + inherit flags into separate directory/inherit ACEs.
+	const fileAllAccess windows.ACCESS_MASK = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1FF
+
 	entries := []windows.EXPLICIT_ACCESS{
 		{
-			AccessPermissions: windows.GENERIC_ALL,
+			AccessPermissions: fileAllAccess,
 			AccessMode:        windows.GRANT_ACCESS,
 			Inheritance:       inheritance,
 			Trustee: windows.TRUSTEE{

@@ -47,16 +47,21 @@ func TestDiskCacheUserOnlyACLWindows(t *testing.T) {
 		if err != nil || dacl == nil {
 			t.Fatalf("DACL(%q) missing: err=%v", target, err)
 		}
-		if dacl.AceCount != 1 {
-			t.Fatalf("expected exactly 1 current-user ACE on %q, got %d", target, dacl.AceCount)
+		if dacl.AceCount == 0 {
+			t.Fatalf("expected at least 1 current-user ACE on %q, got 0", target)
 		}
-		var ace *windows.ACCESS_ALLOWED_ACE
-		if err := windows.GetAce(dacl, 0, &ace); err != nil {
-			t.Fatalf("GetAce(%q) failed: %v", target, err)
-		}
-		aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-		if !aceSID.Equals(wantSID) {
-			t.Fatalf("ACE SID on %q does not match current user SID", target)
+		for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+			var ace *windows.ACCESS_ALLOWED_ACE
+			if err := windows.GetAce(dacl, i, &ace); err != nil {
+				t.Fatalf("GetAce(%q, %d) failed: %v", target, i, err)
+			}
+			if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+				t.Fatalf("unexpected ACE type %d at index %d on %q", ace.Header.AceType, i, target)
+			}
+			aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			if !aceSID.Equals(wantSID) {
+				t.Fatalf("ACE %d SID on %q does not match current user SID", i, target)
+			}
 		}
 	}
 }

@@ -40,6 +40,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.8.
 & "$env:LOCALAPPDATA\skillrouter\bin\skillctl.cmd" doctor --strict
 ```
 
+Windows is verified in clean `windows-latest` CI, which does not replace real-machine testing — real-world Windows feedback is welcome.
+
 ## How it works
 
 Normally, every skill you install is advertised to your agent on every turn, so the prompt grows with your library. SkillRouter flips that:

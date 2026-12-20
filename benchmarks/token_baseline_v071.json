@@ -1,0 +1,123 @@
+{
+  "label": "v0.7.1",
+  "server_version": "0.7.1",
+  "tokenizer": "ceil(chars/4)",
+  "fixture": {
+    "skills": 20,
+    "tracked_github_skills": 20,
+    "updates_available": 1,
+    "up_to_date_skills": 19,
+    "search_queries": 3,
+    "read_skills": [
+      "api-design",
+      "db-migration-safe"
+    ],
+    "huge_skill": "platform-architecture-handbook"
+  },
+  "scenarios": {
+    "mcp_bootstrap": {
+      "instructions_chars": 1161,
+      "instructions_est_tokens": 291,
+      "tool_defs_chars": 4065,
+      "tool_defs_est_tokens": 1017,
+      "tools_list_full_chars": 10380,
+      "chars": 5226,
+      "est_tokens": 1308
+    },
+    "search_skills": {
+      "runs": [
+        {
+          "query": "REST API design pagination error handling",
+          "candidates": 5,
+          "top1": "api-error-handling",
+          "chars": 906,
+          "est_tokens": 227
+        },
+        {
+          "query": "code review pull request security diff",
+          "candidates": 5,
+          "top1": "code-review",
+          "chars": 930,
+          "est_tokens": 233
+        },
+        {
+          "query": "database schema migration zero downtime",
+          "candidates": 5,
+          "top1": "schema-zero-downtime",
+          "chars": 912,
+          "est_tokens": 228
+        }
+      ],
+      "chars": 2748,
+      "est_tokens": 688
+    },
+    "read_skill_first_load": {
+      "runs": [
+        {
+          "skill": "api-design",
+          "chars": 1093,
+          "est_tokens": 274,
+          "instructions_chars": 980,
+          "has_content_hash": false
+        },
+        {
+          "skill": "db-migration-safe",
+          "chars": 461,
+          "est_tokens": 116,
+          "instructions_chars": 387,
+          "has_content_hash": false
+        }
+      ],
+      "chars": 1554,
+      "est_tokens": 390
+    },
+    "read_skill_repeat_load": {
+      "runs": [
+        {
+          "skill": "api-design",
+          "used_if_none_match": false,
+          "not_modified": false,
+          "chars": 1093,
+          "est_tokens": 274
+        },
+        {
+          "skill": "db-migration-safe",
+          "used_if_none_match": false,
+          "not_modified": false,
+          "chars": 461,
+          "est_tokens": 116
+        }
+      ],
+      "chars": 1554,
+      "est_tokens": 390
+    },
+    "read_skill_huge_optional_section": {
+      "mode": "full_load_only",
+      "chars": 13925,
+      "est_tokens": 3482,
+      "default_full_instructions_chars": 13709,
+      "default_full_chars": 13925,
+      "default_full_est_tokens": 3482
+    },
+    "check_updates": {
+      "checked_skills": 20,
+      "updates_available": 1,
+      "up_to_date_count": 19,
+      "up_to_date_items_returned": 19,
+      "chars": 8658,
+      "est_tokens": 2165
+    },
+    "install_flow": {
+      "preview_chars": 553,
+      "preview_est_tokens": 139,
+      "apply_chars": 564,
+      "apply_est_tokens": 141,
+      "chars": 1117,
+      "est_tokens": 280
+    }
+  },
+  "combined_default_workflow": {
+    "chars": 20857,
+    "est_tokens": 5221
+  }
+}

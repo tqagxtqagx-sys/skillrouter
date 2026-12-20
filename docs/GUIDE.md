@@ -1,6 +1,6 @@
 # SkillRouter & `skillctl` Complete Guide
 
-> Back to [README.md](../README.md) · Automated AI setup protocol: [SKILL.md](../SKILL.md)
+> Back to [README.md](../README.md) · Automated AI setup protocol: [skills/install-skillrouter/SKILL.md](../skills/install-skillrouter/SKILL.md)
 
 This guide covers everything needed to operate, customize, verify, and troubleshoot **SkillRouter** (`skillrouter`, the Go MCP server) and **`skillctl`** (the Python 3.10+ stdlib lifecycle CLI).
 
@@ -310,9 +310,9 @@ Install validated skill(s) from a local directory or GitHub repository (`owner/r
 # Inspect skills inside a multi-skill repository without installing
 skillctl add owner/repo --list
 
-# Install one or all skills with dry-run or conflict policy
-skillctl add ./examples --all --dry-run
-skillctl add ./examples --skill api-design --on-conflict skip
+# Install one or all skills from a local directory with dry-run or conflict policy
+skillctl add ./my-skills --all --dry-run
+skillctl add ./my-skills --skill api-design --on-conflict skip
 skillctl add owner/repo@api-design --name my-api-design --rewrite-name
 ```
 

@@ -364,11 +364,19 @@ class SkillCtlUnitTests(unittest.TestCase):
                 # Freshly initialized empty library passes strict doctor immediately
                 self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
 
-                # Bundled examples/ install cleanly and pass strict doctor
+                # Bundled examples/ use SKILL.md.example (so skill installers skip them),
+                # and once staged as SKILL.md they install cleanly and pass strict doctor.
                 examples_dir = Path(__file__).resolve().parents[2] / "examples"
                 if examples_dir.is_dir():
+                    self.assertEqual(list(examples_dir.rglob("SKILL.md")), [])
+                    staged_examples = base / "staged_examples"
+                    shutil.copytree(examples_dir, staged_examples)
+                    staged_files = list(staged_examples.rglob("SKILL.md.example"))
+                    self.assertGreaterEqual(len(staged_files), 2)
+                    for ex_file in staged_files:
+                        ex_file.rename(ex_file.with_name("SKILL.md"))
                     self.assertEqual(
-                        skillctl.main(["--root", str(lib), "add", str(examples_dir), "--all"]),
+                        skillctl.main(["--root", str(lib), "add", str(staged_examples), "--all"]),
                         0,
                     )
                     self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
@@ -740,8 +748,12 @@ class SkillCtlUnitTests(unittest.TestCase):
                 tf.add(fake_skillctl, arcname="skillctl.py")
 
             good_sha = skillctl.compute_file_sha256(asset_path)
+            installer_sha = skillctl.compute_file_sha256(installer)
             sums_path = rel_dir / "checksums.txt"
-            sums_path.write_text(f"{good_sha}  {asset_name}\n", encoding="utf-8")
+            sums_path.write_text(
+                f"{installer_sha}  install.sh\n{good_sha}  {asset_name}\n",
+                encoding="utf-8",
+            )
 
             bin_out = base / "bin_ok"
             env = {
@@ -2426,6 +2438,92 @@ class SkillCtlUnitTests(unittest.TestCase):
                     self.assertIn("check-updates", lin["crontab_line"])
                     self.assertIn("weekly-updates-report.json", lin["crontab_line"])
                     self.assertNotIn(" update ", lin["crontab_line"])
+
+    def test_repo_skill_layout_frontmatter_and_release_packaging(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        # Root SKILL.md removed; install skill lives under skills/install-skillrouter/
+        self.assertFalse((repo_root / "SKILL.md").exists())
+
+        install_skill_dir = repo_root / "skills" / "install-skillrouter"
+        install_skill_md = install_skill_dir / "SKILL.md"
+        weekly_ref = install_skill_dir / "references" / "weekly-maintenance.md"
+        find_skill_dir = repo_root / "skills" / "find-skills"
+        find_skill_md = find_skill_dir / "SKILL.md"
+
+        self.assertTrue(install_skill_md.is_file())
+        self.assertTrue(weekly_ref.is_file())
+        self.assertTrue(find_skill_md.is_file())
+
+        # Example fixtures renamed to SKILL.md.example
+        self.assertEqual(list((repo_root / "examples").rglob("SKILL.md")), [])
+        self.assertTrue((repo_root / "examples" / "api-design" / "SKILL.md.example").is_file())
+        self.assertTrue((repo_root / "examples" / "code-review" / "SKILL.md.example").is_file())
+
+        # Frontmatter validation and folder-name match for both published skills
+        install_text = install_skill_md.read_text(encoding="utf-8")
+        ok_inst, fm_inst = skillctl.parse_frontmatter(install_text)
+        self.assertTrue(ok_inst, msg=str(fm_inst))
+        self.assertEqual(fm_inst.get("name"), install_skill_dir.name)
+        self.assertEqual(fm_inst.get("license"), "MIT")
+        self.assertIn("Python 3.10+", fm_inst.get("compatibility", ""))
+        self.assertIn("macOS", fm_inst.get("compatibility", ""))
+        self.assertIn("Linux", fm_inst.get("compatibility", ""))
+        desc_lower = fm_inst.get("description", "").lower()
+        for kw in ("too many skills", "skill library", "token overhead"):
+            self.assertIn(kw, desc_lower)
+        self.assertIn("author: tqagxtqagx-sys", install_text)
+        self.assertIn('version: "0.7.1"', install_text)
+        # Safe Step 0, cwd-agnostic doctor --strict, rollback guidance, and no benchmarks/run_eval dependency
+        self.assertIn("releases/download/${RELEASE_TAG}", install_text)
+        self.assertIn('RELEASE_TAG="v0.7.1"', install_text)
+        self.assertIn("checksums.txt", install_text)
+        self.assertIn("doctor --strict", install_text)
+        self.assertIn("## Failure & Rollback", install_text)
+        self.assertIn("references/weekly-maintenance.md", install_text)
+        self.assertNotIn("benchmarks/run_eval", install_text)
+        self.assertNotIn("from run_eval import", install_text)
+
+        find_text = find_skill_md.read_text(encoding="utf-8")
+        ok_find, fm_find = skillctl.parse_frontmatter(find_text)
+        self.assertTrue(ok_find, msg=str(fm_find))
+        self.assertEqual(fm_find.get("name"), find_skill_dir.name)
+        self.assertEqual(fm_find.get("license"), "MIT")
+        self.assertIn("SkillRouter MCP server", fm_find.get("compatibility", ""))
+        self.assertIn("Skip simple tasks first", find_text)
+        self.assertIn("requires a configured **SkillRouter MCP server**", find_text)
+
+        # Installing both repo skills into a fresh library must pass strict doctor (checks frontmatter + links)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                lib = base / "SkillLib"
+                self.assertEqual(skillctl.main(["init", "--library", str(lib)]), 0)
+                self.assertEqual(
+                    skillctl.main(["--root", str(lib), "add", str(repo_root / "skills"), "--all"]),
+                    0,
+                )
+                self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
+            finally:
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
+        # README, release workflow, and Dockerfile alignment
+        readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+        self.assertIn("skills/install-skillrouter", readme_text)
+        self.assertIn("npx skills add tqagxtqagx-sys/skillrouter --skill install-skillrouter", readme_text)
+        self.assertIn("mhingston/skillrouter", readme_text)
+
+        release_text = (repo_root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("cp install.sh dist/install.sh", release_text)
+        self.assertIn("sha256sum install.sh skillrouter_* > checksums.txt", release_text)
+
+        dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("SKILL.md.example", dockerfile_text)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ COPY tools/skillctl.py /app/tools/skillctl.py
 COPY examples /app/examples
 
 RUN printf '#!/bin/sh\nexec python3 -B /app/tools/skillctl.py "$@"\n' > /usr/local/bin/skillctl \
+    && for f in /app/examples/*/SKILL.md.example; do [ -f "$f" ] && mv "$f" "${f%.example}"; done \
     && chmod 0755 /usr/local/bin/skillrouter /usr/local/bin/skillctl /app/tools/skillctl.py \
     && chown -R skillrouter:skillrouter /app /home/skillrouter
 

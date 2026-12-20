@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Optional existing tag to publish (e.g. v0.7.0); leave empty to build artifacts only'
+        description: 'Optional existing tag to publish (e.g. v0.7.1); leave empty to build artifacts only'
         required: false
         type: string
 
@@ -39,6 +39,7 @@ jobs:
           test -z "$(gofmt -l .)"
           go test -race ./...
           go vet ./...
+          sh -n install.sh
           python3 -B -m unittest discover -s tools/tests -v
 
       - name: Cross-compile static binaries and checksums
@@ -59,7 +60,7 @@ jobs:
 
           VERSION="${TAG#v}"
           if [ -z "${VERSION}" ]; then
-            VERSION="0.7.0-dev"
+            VERSION="0.7.1-dev"
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
@@ -108,9 +109,12 @@ jobs:
             rm -rf "${STAGE}"
           done
 
+          cp install.sh dist/install.sh
+          chmod 0755 dist/install.sh
+
           (
             cd dist
-            sha256sum skillrouter_* > checksums.txt
+            sha256sum install.sh skillrouter_* > checksums.txt
             sha256sum -c checksums.txt
           )
           ls -lh dist/

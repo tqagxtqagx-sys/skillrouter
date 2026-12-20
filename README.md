@@ -3,7 +3,7 @@
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-tqagxtqagx-sys-skillrouter-bc52c479/badge.svg)](https://www.tensorblock.co/mcp/servers/github-tqagxtqagx-sys-skillrouter-bc52c479)
 
 [![CI](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml)
-[![Release: v0.7.0](https://img.shields.io/badge/Release-v0.7.0-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.7.0)
+[![Release: v0.7.1](https://img.shields.io/badge/Release-v0.7.1-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.7.1)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%26%20Linux%20CI%20%C2%B7%20Windows%20prebuilt-informational.svg)](docs/GUIDE.md#platform-support)
 [![SkillRouter MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter/badges/score.svg)](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter)
@@ -22,10 +22,18 @@ SkillRouter pairs a **prebuilt sub-millisecond Go MCP server (`skillrouter`)** w
 
 ### Option A — Let Your AI Set It Up
 
-**No Go compiler required.** Paste this prompt into **Claude Code, Codex, Cursor, Gemini CLI, Antigravity**, or any coding agent (follows [`SKILL.md`](SKILL.md)):
+**No Go compiler required.** Install the [`skills/install-skillrouter`](skills/install-skillrouter/SKILL.md) setup skill directly into your coding agent (**Claude Code, Codex, Cursor, Gemini CLI, Antigravity**, etc.):
+
+```bash
+npx skills add tqagxtqagx-sys/skillrouter --skill install-skillrouter
+```
+
+Then ask your agent to set up SkillRouter (it works from any directory without cloning this repository—downloading `install.sh` and `checksums.txt` only from the pinned `v0.7.1` GitHub Release assets, verifying SHA-256, asking for explicit consent before running, previewing `migrate` and `connect` with `--dry-run`, and verifying with `skillctl doctor --strict`).
+
+Or paste this prompt directly (follows [`skills/install-skillrouter/SKILL.md`](skills/install-skillrouter/SKILL.md)):
 
 ```text
-Clone https://github.com/tqagxtqagx-sys/skillrouter.git, read SKILL.md in its root, and set up SkillRouter for me: first check if I already have a central skill library before creating ~/SkillLibrary, install the prebuilt SHA-256-verified binary and skillctl via ./install.sh (no Go required), preview `skillctl migrate --dry-run` before `--apply`, preview `skillctl connect --client auto --dry-run` before `--apply`, and verify with `skillctl doctor --strict`.
+Follow skills/install-skillrouter/SKILL.md from https://github.com/tqagxtqagx-sys/skillrouter to set up SkillRouter for me: first check if I already have a central skill library before creating ~/SkillLibrary, verify install.sh against v0.7.1 Release checksums.txt and ask my consent before running it (no Go required), preview `skillctl migrate --dry-run` before `--apply`, preview `skillctl connect --client auto --dry-run` before `--apply`, and verify with `skillctl doctor --strict`.
 ```
 
 ### Option B — Terminal Commands
@@ -214,11 +222,14 @@ Updates Available (1):
 
 ## Try It Locally with `examples/`
 
-Test immediately against the two bundled sample skills ([`examples/api-design`](examples/api-design/SKILL.md) and [`examples/code-review`](examples/code-review/SKILL.md)):
+The two bundled sample fixtures ([`examples/api-design`](examples/api-design/SKILL.md.example) and [`examples/code-review`](examples/code-review/SKILL.md.example)) use the `.example` suffix so skill installers like `npx skills add` discover only the real skills under `skills/`. Copy them into a temporary folder with `SKILL.md` to test locally:
 
 ```bash
 ./install.sh
-"$HOME/.local/bin/skillrouter" --skills-dir ./examples
+DEMO_DIR="$(mktemp -d)"
+cp -R ./examples/* "$DEMO_DIR/"
+for f in "$DEMO_DIR"/*/SKILL.md.example; do mv "$f" "${f%.example}"; done
+"$HOME/.local/bin/skillrouter" --skills-dir "$DEMO_DIR"
 ```
 
 ### Glama MCP Directory
@@ -234,7 +245,7 @@ SkillRouter is listed on the [Glama MCP Server Directory](https://glama.ai/mcp/s
 | Guide | What's Inside |
 | --- | --- |
 | **[Complete Guide (`docs/GUIDE.md`)](docs/GUIDE.md)** | Full architecture, all 7 [MCP tools](docs/GUIDE.md#mcp-tools-reference), all [`skillctl` commands](docs/GUIDE.md#skillctl-cli-reference), [weekly update workflow](docs/GUIDE.md#safe-weekly-update-workflow), [`--auto-ingest` rules](docs/GUIDE.md#optional-auto-ingest-watcher), [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search), [platform support](docs/GUIDE.md#platform-support), [security model](docs/GUIDE.md#security-model), [benchmarks & tests](docs/GUIDE.md#benchmarks-and-testing), and [troubleshooting](docs/GUIDE.md#troubleshooting). |
-| **[AI Setup Skill (`SKILL.md`)](SKILL.md)** | Step-by-step automated installation, migration, and verification protocol for coding agents. |
+| **[AI Setup Skill (`skills/install-skillrouter`)](skills/install-skillrouter/SKILL.md)** | Step-by-step automated installation, migration, and verification protocol for coding agents. |
 | **[Retrieval Eval (`eval/README.md`)](eval/README.md)** | Harness-agnostic evaluation corpus, protected holdout design, and lexical baseline metrics. |
 
 ---

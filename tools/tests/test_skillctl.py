@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -2446,11 +2447,13 @@ class SkillCtlUnitTests(unittest.TestCase):
 
         install_skill_dir = repo_root / "skills" / "install-skillrouter"
         install_skill_md = install_skill_dir / "SKILL.md"
+        rollback_ref = install_skill_dir / "references" / "rollback-and-recovery.md"
         weekly_ref = install_skill_dir / "references" / "weekly-maintenance.md"
         find_skill_dir = repo_root / "skills" / "find-skills"
         find_skill_md = find_skill_dir / "SKILL.md"
 
         self.assertTrue(install_skill_md.is_file())
+        self.assertTrue(rollback_ref.is_file())
         self.assertTrue(weekly_ref.is_file())
         self.assertTrue(find_skill_md.is_file())
 
@@ -2472,16 +2475,31 @@ class SkillCtlUnitTests(unittest.TestCase):
         for kw in ("too many skills", "skill library", "token overhead"):
             self.assertIn(kw, desc_lower)
         self.assertIn("author: tqagxtqagx-sys", install_text)
-        self.assertIn('version: "0.7.1"', install_text)
-        # Safe Step 0, cwd-agnostic doctor --strict, rollback guidance, and no benchmarks/run_eval dependency
+        self.assertIn('version: "0.7.2"', install_text)
+        # Safe pinned release flow, 5 concise stages, calm wording (zero scanner false-alarm patterns)
         self.assertIn("releases/download/${RELEASE_TAG}", install_text)
-        self.assertIn('RELEASE_TAG="v0.7.1"', install_text)
+        self.assertIn('RELEASE_TAG="v0.7.2"', install_text)
         self.assertIn("checksums.txt", install_text)
         self.assertIn("doctor --strict", install_text)
         self.assertIn("## Failure & Rollback", install_text)
+        self.assertIn("references/rollback-and-recovery.md", install_text)
         self.assertIn("references/weekly-maintenance.md", install_text)
-        self.assertNotIn("benchmarks/run_eval", install_text)
-        self.assertNotIn("from run_eval import", install_text)
+        for stage in ("## Stage 1:", "## Stage 2:", "## Stage 3:", "## Stage 4:", "## Stage 5:"):
+            self.assertIn(stage, install_text)
+        for forbidden in (
+            "chmod +x",
+            "rm -rf",
+            "STOP",
+            "Non-Negotiable",
+            "benchmarks/run_eval",
+            "from run_eval import",
+            "## Stage 6:",
+            "## Step 6:",
+        ):
+            self.assertNotIn(forbidden, install_text)
+        rollback_text = rollback_ref.read_text(encoding="utf-8")
+        self.assertNotIn("chmod +x", rollback_text)
+        self.assertNotIn("rm -rf", rollback_text)
 
         find_text = find_skill_md.read_text(encoding="utf-8")
         ok_find, fm_find = skillctl.parse_frontmatter(find_text)
@@ -2489,8 +2507,11 @@ class SkillCtlUnitTests(unittest.TestCase):
         self.assertEqual(fm_find.get("name"), find_skill_dir.name)
         self.assertEqual(fm_find.get("license"), "MIT")
         self.assertIn("SkillRouter MCP server", fm_find.get("compatibility", ""))
+        self.assertIn('version: "0.7.2"', find_text)
         self.assertIn("Skip simple tasks first", find_text)
         self.assertIn("requires a configured **SkillRouter MCP server**", find_text)
+        self.assertIn("install_skill", find_text)
+        self.assertLessEqual(len(find_text.splitlines()), 40)
 
         # Installing both repo skills into a fresh library must pass strict doctor (checks frontmatter + links)
         with tempfile.TemporaryDirectory() as tmp:
@@ -2524,6 +2545,318 @@ class SkillCtlUnitTests(unittest.TestCase):
 
         dockerfile_text = (repo_root / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("SKILL.md.example", dockerfile_text)
+
+    def test_unified_pull_agents_local_script_warnings_and_keep_originals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "MyCustomLibrary"
+            agent_a = base / "agent-a"
+            agent_b = base / "agent-b"
+            local_src = base / "incoming" / "local-tool"
+
+            # Skill with executable script (extension + shebang + chmod)
+            write_skill(agent_a / "scripted-a", "scripted-a", "Agent A skill with scripts", "# Alpha")
+            (agent_a / "scripted-a" / "scripts").mkdir()
+            sh_path = agent_a / "scripted-a" / "scripts" / "setup.sh"
+            sh_path.write_text("#!/usr/bin/env sh\necho hi\n", encoding="utf-8")
+            sh_path.chmod(0o755)
+            shebang_only = agent_a / "scripted-a" / "scripts" / "runner"
+            shebang_only.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+
+            # Identical skill in agent_b and conflict skill
+            write_skill(agent_b / "clean-b", "clean-b", "Clean skill without scripts", "# Beta")
+            write_skill(agent_a / "shared-conflict", "shared-conflict", "Conflict v1", "# Conflict v1")
+            write_skill(agent_b / "shared-conflict", "shared-conflict", "Conflict v2", "# Conflict v2")
+
+            # Protected .system skill
+            write_skill(agent_a / ".system" / "builtin-sys", "builtin-sys", "System", "# Sys")
+
+            # Local candidate skill with Python script
+            write_skill(local_src, "local-tool", "Local skill", "# Local Body")
+            (local_src / "references").mkdir()
+            (local_src / "references" / "notes.md").write_text("notes\n", encoding="utf-8")
+            (local_src / "helper.py").write_text("print('helper')\n", encoding="utf-8")
+            orig_local_sha = skillctl.compute_dir_sha256(local_src)
+
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                # 1. Dry-run pull from agents into a brand-new custom folder (does not exist yet)
+                dry_buf = io.StringIO()
+                with redirect_stdout(dry_buf):
+                    rc = skillctl.main(
+                        [
+                            "pull",
+                            "agents",
+                            "--library",
+                            str(lib),
+                            "--source",
+                            str(agent_a),
+                            "--source",
+                            str(agent_b),
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                dry_rep = json.loads(dry_buf.getvalue())
+                self.assertTrue(dry_rep["dry_run"])
+                self.assertFalse(dry_rep["originals_modified"])
+                self.assertEqual(dry_rep["source_kind"], "agents")
+                self.assertFalse(lib.exists())
+                by_name = {x["name"]: x for x in dry_rep["installed"]}
+                self.assertEqual(sorted(by_name.keys()), ["clean-b", "scripted-a"])
+                self.assertIn("scripts/setup.sh", by_name["scripted-a"]["executable_scripts"])
+                self.assertIn("scripts/runner", by_name["scripted-a"]["executable_scripts"])
+                self.assertIn("executable script", by_name["scripted-a"]["warning"])
+                self.assertNotIn("warning", by_name["clean-b"])
+                self.assertEqual([s["name"] for s in dry_rep["skipped"]], ["shared-conflict"])
+
+                # 2. Apply pull from agents with --on-conflict rename -> copies unique + renamed conflict, keeps ALL originals
+                app_buf = io.StringIO()
+                with redirect_stdout(app_buf):
+                    rc = skillctl.main(
+                        [
+                            "pull",
+                            "agents",
+                            "--library",
+                            str(lib),
+                            "--source",
+                            str(agent_a),
+                            "--source",
+                            str(agent_b),
+                            "--on-conflict",
+                            "rename",
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                app_rep = json.loads(app_buf.getvalue())
+                self.assertEqual(app_rep["status"], "ok")
+                self.assertFalse(app_rep["dry_run"])
+                self.assertTrue((lib / "scripted-a" / "SKILL.md").is_file())
+                self.assertTrue((lib / "clean-b" / "SKILL.md").is_file())
+                # All originals remain completely intact
+                self.assertTrue((agent_a / "scripted-a" / "SKILL.md").is_file())
+                self.assertTrue((agent_b / "clean-b" / "SKILL.md").is_file())
+                self.assertTrue((agent_a / "shared-conflict" / "SKILL.md").is_file())
+                self.assertTrue((agent_b / "shared-conflict" / "SKILL.md").is_file())
+                self.assertFalse((lib / "builtin-sys").exists())
+
+                # 3. Re-running migrate --apply --keep-originals keeps identical duplicates in agent folders untouched
+                mig_buf = io.StringIO()
+                with redirect_stdout(mig_buf):
+                    rc = skillctl.main(
+                        [
+                            "migrate",
+                            "--library",
+                            str(lib),
+                            "--source",
+                            str(agent_a),
+                            "--source",
+                            str(agent_b),
+                            "--keep-originals",
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                mig_rep = json.loads(mig_buf.getvalue())
+                self.assertTrue(mig_rep["keep_originals"])
+                self.assertEqual(mig_rep["actions_taken"]["archived_and_removed"], [])
+                self.assertTrue((agent_a / "scripted-a" / "SKILL.md").is_file())
+                self.assertTrue((agent_b / "clean-b" / "SKILL.md").is_file())
+
+                # 4. Pull local SKILL.md with custom --name (dry-run then apply) -> original unchanged
+                loc_dry = io.StringIO()
+                with redirect_stdout(loc_dry):
+                    rc = skillctl.main(
+                        [
+                            "pull",
+                            str(local_src / "SKILL.md"),
+                            "--library",
+                            str(lib),
+                            "--name",
+                            "my-local-tool",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                ld = json.loads(loc_dry.getvalue())
+                self.assertTrue(ld["dry_run"])
+                self.assertEqual(ld["installed"][0]["name"], "my-local-tool")
+                self.assertIn("helper.py", ld["installed"][0]["executable_scripts"])
+                self.assertIn("references/notes.md", ld["installed"][0]["files"])
+
+                loc_app = io.StringIO()
+                with redirect_stdout(loc_app):
+                    rc = skillctl.main(
+                        [
+                            "pull",
+                            str(local_src / "SKILL.md"),
+                            "--library",
+                            str(lib),
+                            "--name",
+                            "my-local-tool",
+                            "--apply",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertTrue((lib / "my-local-tool" / "SKILL.md").is_file())
+                self.assertEqual(skillctl.compute_dir_sha256(local_src), orig_local_sha)
+
+                # 5. Library initialized solely via pull passes strict doctor
+                self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
+            finally:
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
+
+    def test_empty_folder_install_and_setup_without_repo_or_go(self) -> None:
+        """End-to-end test running verified install.sh + skillctl pull + doctor --strict from an empty cwd."""
+        import hashlib
+        import http.server
+        import socketserver
+        import threading
+
+        repo_root = Path(__file__).resolve().parents[2]
+        sys_uname = os.uname().sysname if hasattr(os, "uname") else "Linux"
+        os_name = "darwin" if sys_uname == "Darwin" else "linux"
+        raw_arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
+        arch_name = "arm64" if raw_arch in ("arm64", "aarch64") else "amd64"
+        asset_name = f"skillrouter_{os_name}_{arch_name}.tar.gz"
+        release_tag = "v0.7.2"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            empty_cwd = base / "empty-workdir"
+            empty_cwd.mkdir()
+            empty_lib = base / "EmptyLibrary"
+            empty_lib.mkdir()
+            bin_dir = base / "bin"
+            state_dir = base / "state"
+            serve_root = base / "server"
+            rel_dir = serve_root / "releases" / "download" / release_tag
+            rel_dir.mkdir(parents=True)
+
+            # Package a release archive with a stub skillrouter binary + real tools/skillctl.py
+            stage = base / "stage"
+            stage.mkdir()
+            stub_bin = stage / "skillrouter"
+            stub_bin.write_text("#!/usr/bin/env sh\nif [ \"$1\" = \"--version\" ]; then echo 0.7.2; fi\n", encoding="utf-8")
+            stub_bin.chmod(0o755)
+            shutil.copy2(repo_root / "tools" / "skillctl.py", stage / "skillctl.py")
+            shutil.copy2(repo_root / "LICENSE", stage / "LICENSE")
+            shutil.copy2(repo_root / "README.md", stage / "README.md")
+
+            archive_path = rel_dir / asset_name
+            with tarfile.open(archive_path, "w:gz") as tf:
+                for fname in ("skillrouter", "skillctl.py", "LICENSE", "README.md"):
+                    tf.add(stage / fname, arcname=fname)
+
+            shutil.copy2(repo_root / "install.sh", rel_dir / "install.sh")
+            install_sha = hashlib.sha256((rel_dir / "install.sh").read_bytes()).hexdigest()
+            archive_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            (rel_dir / "checksums.txt").write_text(
+                f"{install_sha}  install.sh\n{archive_sha}  {asset_name}\n",
+                encoding="utf-8",
+            )
+
+            # Prepare one incoming local skill with a script to pull into empty_lib
+            cand_skill = base / "sample-skill"
+            write_skill(cand_skill, "sample-skill", "Empty folder install test skill", "# Sample")
+            (cand_skill / "run.sh").write_text("#!/usr/bin/env sh\necho ok\n", encoding="utf-8")
+
+            # Serve release assets over loopback HTTP
+            class QuietHandler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *a: Any, **kw: Any) -> None:
+                    super().__init__(*a, directory=str(serve_root), **kw)
+
+                def log_message(self, fmt: str, *args: Any) -> None:
+                    pass
+
+            httpd = socketserver.TCPServer(("127.0.0.1", 0), QuietHandler)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base_url = f"http://127.0.0.1:{port}/releases"
+                dl_tmp = base / "dl-tmp"
+                dl_tmp.mkdir()
+                # Download & verify install.sh from pinned release exactly as Stage 2 documents (from empty_cwd)
+                verify_cmd = (
+                    f'curl -fsSL -o "{dl_tmp}/install.sh" "{base_url}/download/{release_tag}/install.sh" '
+                    f'&& curl -fsSL -o "{dl_tmp}/checksums.txt" "{base_url}/download/{release_tag}/checksums.txt"'
+                )
+                subprocess.run(["sh", "-c", verify_cmd], cwd=str(empty_cwd), check=True)
+                actual_sha = hashlib.sha256((dl_tmp / "install.sh").read_bytes()).hexdigest()
+                self.assertEqual(actual_sha, install_sha)
+
+                # Run verified install.sh from empty_cwd with Go intentionally unavailable in env
+                env = os.environ.copy()
+                env["SKILLROUTER_RELEASE_BASE_URL"] = base_url
+                env["SKILLROUTER_OS"] = os_name
+                env["SKILLROUTER_ARCH"] = arch_name
+                env["SKILLCTL_STATE_DIR"] = str(state_dir)
+                res = subprocess.run(
+                    ["sh", str(dl_tmp / "install.sh"), "--version", release_tag, "--bin-dir", str(bin_dir)],
+                    cwd=str(empty_cwd),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+                self.assertIn("version 0.7.2", res.stdout)
+
+                # Clean up downloaded installer temp dir using rm -f + rmdir (no rm -rf)
+                (dl_tmp / "install.sh").unlink()
+                (dl_tmp / "checksums.txt").unlink()
+                dl_tmp.rmdir()
+                self.assertFalse(dl_tmp.exists())
+
+                installed_skillctl = bin_dir / "skillctl"
+                self.assertTrue(installed_skillctl.is_file())
+
+                # Pull skill into empty_lib (dry-run preview then apply) and run doctor --strict from empty_cwd
+                dry = subprocess.run(
+                    [sys.executable, "-B", str(installed_skillctl), "pull", str(cand_skill), "--library", str(empty_lib), "--json"],
+                    cwd=str(empty_cwd),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                dry_data = json.loads(dry.stdout)
+                self.assertTrue(dry_data["dry_run"])
+                self.assertEqual(list(empty_lib.iterdir()), [])
+                self.assertIn("run.sh", dry_data["installed"][0]["executable_scripts"])
+
+                app = subprocess.run(
+                    [sys.executable, "-B", str(installed_skillctl), "pull", str(cand_skill), "--library", str(empty_lib), "--apply", "--json"],
+                    cwd=str(empty_cwd),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                app_data = json.loads(app.stdout)
+                self.assertEqual(app_data["status"], "ok")
+
+                doc = subprocess.run(
+                    [sys.executable, "-B", str(installed_skillctl), "--root", str(empty_lib), "doctor", "--strict"],
+                    cwd=str(empty_cwd),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(doc.returncode, 0, msg=f"stdout={doc.stdout}\nstderr={doc.stderr}")
+                self.assertIn("SkillLibrary Doctor [OK]", doc.stdout)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
 
 if __name__ == "__main__":

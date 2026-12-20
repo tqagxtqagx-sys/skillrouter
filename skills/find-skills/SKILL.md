@@ -6,6 +6,8 @@ compatibility: Requires a configured SkillRouter MCP server exposing search_skil
 metadata:
   author: tqagxtqagx-sys
   version: "0.8.0"
+  homepage: https://github.com/tqagxtqagx-sys/skillrouter
+  repository: https://github.com/tqagxtqagx-sys/skillrouter
 ---
 
 # Find Skills

@@ -6,6 +6,8 @@ compatibility: Requires Python 3.10+ and curl/tar on macOS or Linux (Go is not r
 metadata:
   author: tqagxtqagx-sys
   version: "0.8.0"
+  homepage: https://github.com/tqagxtqagx-sys/skillrouter
+  repository: https://github.com/tqagxtqagx-sys/skillrouter
 ---
 
 # SkillRouter Guided Setup

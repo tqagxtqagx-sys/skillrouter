@@ -66,24 +66,50 @@ Without SkillRouter (Native Discovery)        With SkillRouter (Progressive Disc
 │ every turn + verbose skill dumps   │        └───────────────────┬────────────────────┘
 └─────────────────┬──────────────────┘                            │
                   ▼                                    1. search_skills(query)
-        Growing prompt overhead                        → 3–5 compact 1-line summaries (≤160 chars)
+        Growing prompt overhead                        → default 3 compact 1-line summaries (≤160 chars, max 10)
                                                        → 0 results on vague/off-topic queries
                                                                   │
                                                        2. read_skill(name)
-                                                       → selected SKILL.md + compact dir counts
+                                                       → lossless SKILL.md + content_hash (if_none_match skips repeats)
+                                                       → optional toc_only / section for huge skills
                                                                   │
                                                        3. read_resource(name, path, lines)
                                                        → bounded slices (default 200, cap 400 lines)
 ```
 
-### Scoped Token Savings & Performance
+### Measured Token Savings (Lossless, Reproducible Benchmark)
 
-| Operation / Metric | Scope & Mechanism | Measured Result |
+SkillRouter **never summarizes or lossily compresses `SKILL.md` instructions**. Token savings come purely from protocol hygiene and progressive disclosure: smaller default search fan-out (`5 → 3`, max stays `10`), conditional caching on `read_skill` (`content_hash` + `if_none_match`), hiding `up_to_date` entries by default in `check_updates` (`include_up_to_date` opt-in while preserving `up_to_date_count` and surfacing any local conflicts), shorter MCP instructions/tool schemas, and omitting zero-value or duplicated response fields.
+
+Reproducible offline benchmark via [`benchmarks/token_bench.py`](benchmarks/token_bench.py) (20-skill self-contained fixture with local Git repos, real stdio MCP JSON-RPC, deterministic `ceil(chars / 4)` token estimate; raw JSON saved in [`benchmarks/token_baseline_v071.json`](benchmarks/token_baseline_v071.json) and [`benchmarks/token_after_v072_batch1.json`](benchmarks/token_after_v072_batch1.json)):
+
+| Scenario | Before (`v0.7.1`) | After (`Batch 1`) | Delta | Savings |
+| --- | ---: | ---: | ---: | ---: |
+| MCP bootstrap (`instructions` + tool schemas) | 1,308 tok | 926 tok | -382 tok | **29.2%** |
+| `search_skills` (3 multi-match queries, default limit `5 → 3`) | 688 tok | 419 tok | -269 tok | **39.1%** |
+| `read_skill` first load (2 skills, lossless full body) | 390 tok | 401 tok | +11 tok | -2.8%* |
+| `read_skill` repeat load (2 unchanged skills, `if_none_match`) | 390 tok | 40 tok | -350 tok | **89.7%** |
+| `check_updates` (20 tracked: 1 update, 19 up-to-date hidden) | 2,165 tok | 358 tok | -1,807 tok | **83.5%** |
+| `install_skill` flow (preview + apply, deduplicated response) | 280 tok | 133 tok | -147 tok | **52.5%** |
+| **Total default workflow** | **5,221 tok** | **2,277 tok** | **-2,944 tok** | **56.4%** |
+| *Optional huge skill (`toc_only` + `section`, opt-in only)* | *3,482 tok* | *843 tok* | *-2,639 tok* | ***75.8%*** |
+
+*\*First `read_skill` load returns the exact byte-for-byte `SKILL.md` body plus a 16-char `content_hash` (+11 tok across 2 skills), unlocking 89.7% savings on repeat reads (combined first + repeat: 780 → 441 tok, **43.5% savings**). Reproduce locally:*
+
+```bash
+python3 benchmarks/token_bench.py --compare benchmarks/token_baseline_v071.json
+```
+
+*(Note: `check_updates` and `install_skill` responses include temporary fixture root paths, so absolute byte counts vary slightly with OS temp-directory path length; `mcp_bootstrap`, `search_skills`, and `read_skill` are OS-independent.)*
+
+### Runtime Characteristics
+
+| Operation / Metric | Scope & Mechanism | Behavior |
 | --- | --- | --- |
-| **`search_skills` payload** | Compact 1-line summaries (≤160 chars, top 5) vs verbose multi-paragraph descriptions | **65–80% fewer tokens** per search response |
-| **`read_skill` payload** | `SKILL.md` body + compact `resource_count`/`resource_dirs` (omits subfile & `assets/` lists by default) | **58–75% fewer tokens** on resource-heavy skills |
-| **`read_resource` payload** | Bounded line-range reads (default 200 lines, cap 400 lines / 32 KiB) vs dumping full files | **Up to 95.9% fewer tokens** on large files |
-| **Lexical search latency** | Local in-memory BM25F + Unicode/Arabic retrieval, zero external API calls | **< 1 ms** across **330+ skills** |
+| **`search_skills` payload** | Compact 1-line summaries (≤160 chars, default 3, max 10) | Abstains (`[]`) on vague/off-topic queries |
+| **`read_skill` payload** | Lossless `SKILL.md` body + `content_hash` + compact `resource_dirs` | `if_none_match` returns `not_modified: true` without resending body; optional `toc_only`/`section` for huge skills |
+| **`read_resource` payload** | Bounded line-range reads (default 200 lines, cap 400 lines / 32 KiB) | Streams text slices without dumping full files |
+| **Lexical search latency** | Local in-memory BM25F + Unicode/Arabic retrieval, zero external API calls | **< 1 ms** in-process |
 | **Native discovery footprint** | Skills stored in `~/SkillLibrary` outside native agent directories | **Constant footprint** (0 native skills via MCP, or 1 tiny `find-skills` bootstrap skill) |
 | **Live catalogue reload** | Automatic stat-signature check (2s TTL + singleflight reload) | **Automatic** (no MCP restart needed after skill edits) |
 

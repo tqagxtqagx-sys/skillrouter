@@ -57,8 +57,8 @@ SkillRouter splits storage, retrieval, and lifecycle management cleanly:
 
 SkillRouter exposes a tight retrieval contract so agents pay tokens only for what they actually use:
 
-1. **Discover (`search_skills`):** Returns at most 5 (max 10) compact one-line summaries (≤160 Unicode runes each). Vague or off-topic queries trigger the abstention gate and return `[]`.
-2. **Load instructions (`read_skill`):** Returns the chosen skill's `SKILL.md` body plus compact `resource_count` and `resource_dirs` (e.g., `["references (2)"]`). Subfile paths and `assets/*` are omitted by default.
+1. **Discover (`search_skills`):** Returns at most 3 by default (max 10) compact one-line summaries (≤160 Unicode runes each). Vague or off-topic queries trigger the abstention gate and return `[]`.
+2. **Load instructions (`read_skill`):** Returns the chosen skill's lossless `SKILL.md` body, a 16-char `content_hash` (reusable via `if_none_match` so repeat reads return `not_modified: true` without resending the body), plus compact `resource_count` and `resource_dirs` when non-zero (e.g., `["references (2)"]`). Subfile paths and `assets/*` are omitted by default; optional `toc_only` and `section` parameters are available for huge multi-section skills (never enabled by default).
 3. **Read slices (`read_resource`):** Reads a bounded line window (default 200 lines, hard cap 400 lines / 32 KiB per response) or paginates a resource directory (`path="."` or `"references/"`, default 30, cap 50).
 
 SkillRouter also registers an MCP resource at `skillrouter://find-skills` containing concise discovery guidance. For harnesses that do not automatically surface MCP server instructions, you can optionally place the tiny bootstrap skill [`skills/find-skills/SKILL.md`](../skills/find-skills/SKILL.md) in the harness's native directory.
@@ -94,13 +94,13 @@ Search the indexed catalogue by task intent and return compact one-line candidat
 
 - **Arguments:**
   - `query` (`string`, required): Specific task intent and domain/tool keywords.
-  - `limit` (`integer`, optional): Max candidates to return (default `5`, hard cap `10`).
+  - `limit` (`integer`, optional): Max candidates to return (default `3`, hard cap `10`).
 - **Response fields:** `candidates` (`[{ name, description, score }]`), plus optional `stale` and `degraded_reason`.
 - **Behavior:** Returns `[]` on vague/stopword-only or low-confidence off-topic queries. Candidate descriptions are compact single-line summaries (≤160 runes), while full descriptions remain indexed for ranking.
 
 ```json
 // Request
-{ "query": "design REST API cursor pagination and idempotency keys", "limit": 5 }
+{ "query": "design REST API cursor pagination and idempotency keys", "limit": 3 }
 
 // Response
 {
@@ -116,25 +116,39 @@ Search the indexed catalogue by task intent and return compact one-line candidat
 
 ### 2. `read_skill`
 
-Load the `SKILL.md` body for a single chosen skill without dumping its entire file tree.
+Load the lossless `SKILL.md` body for a single chosen skill without dumping its entire file tree.
 
 - **Arguments:**
   - `name` (`string`, required): Exact skill name returned by `search_skills`.
+  - `if_none_match` (`string`, optional): Prior `content_hash`; when unchanged, returns `not_modified: true` without re-sending `instructions` (or `toc`).
+  - `toc_only` (`boolean`, optional, default `false`): Opt-in for huge skills only—returns Markdown heading TOC (`toc`, `total_lines`) instead of `instructions`.
+  - `section` (`string`, optional): Opt-in for huge skills only—returns one verbatim Markdown heading section (with `start_line`, `end_line`, `total_lines`). Cannot be combined with `toc_only`.
   - `include_resources` (`boolean`, optional, default `false`): Include a bounded list of resource paths.
   - `resource_prefix` (`string`, optional): Filter listed resources by prefix (e.g., `"references/"` or `"assets/"`; automatically enables listing).
   - `resource_limit` (`integer`, optional): Max resource paths returned (default `30`, hard cap `50`).
-- **Response fields:** `name`, `instructions`, `resource_count`, `resource_dirs`, `hidden_assets_count`, plus optional `resources`, `resources_truncated`, `stale`, `degraded_reason`.
+- **Response fields:** `name`, `content_hash`, `instructions` (omitted when `not_modified` or `toc_only`), plus optional `not_modified`, `toc`, `section`, `start_line`, `end_line`, `total_lines`, `resource_count` (omitted when `0`), `resource_dirs`, `hidden_assets_count`, `resources`, `resources_truncated`, `stale`, `degraded_reason`.
 
 ```json
-// Request
+// Request (first load)
 { "name": "api-design" }
 
 // Response
 {
   "name": "api-design",
+  "content_hash": "a8db827aff18917e",
   "instructions": "# REST API Design\n...",
   "resource_count": 1,
   "resource_dirs": ["references (1)"]
+}
+
+// Request (repeat load when unchanged)
+{ "name": "api-design", "if_none_match": "a8db827aff18917e" }
+
+// Response
+{
+  "name": "api-design",
+  "content_hash": "a8db827aff18917e",
+  "not_modified": true
 }
 ```
 
@@ -190,11 +204,12 @@ Read-only inspection of upstream GitHub updates for skills recorded in `skills.l
 
 - **Arguments:**
   - `names` (`string[]`, optional): Specific GitHub-tracked skill names to check (omit to check all GitHub-tracked skills).
-- **Response fields:** `status`, `read_only`, `library_root`, `checked_at`, `checked_skills`, `checked_repos`, `repos_unchanged`, `repos_changed`, `updates_available`, `up_to_date_count`, `local_conflicts_count`, `error_count`, `updates` (with commits, changed files, bounded `SKILL.md` diff snippet, and local conflict flags), `up_to_date`, `errors`.
+  - `include_up_to_date` (`boolean`, optional, default `false`): Include the full `up_to_date` skill array (omitted by default to save tokens; `up_to_date_count` is always returned, and any up-to-date skill with `local_conflict: true` is surfaced in `up_to_date_conflicts`).
+- **Response fields:** `status`, `read_only`, `library_root`, `checked_at`, `checked_skills`, `checked_repos`, `updates_available`, `up_to_date_count`, plus non-zero/non-empty `repos_unchanged`, `repos_changed`, `local_conflicts_count`, `error_count`, `updates` (with commits, changed files, bounded `SKILL.md` diff snippet, and local conflict flags), `up_to_date` (when `include_up_to_date: true`), `up_to_date_conflicts` (when `include_up_to_date: false` and an up-to-date skill has local edits), and `errors`.
 - **Annotations:** `readOnlyHint: true`, `idempotentHint: true`.
 
 ```json
-// Request (check all GitHub-tracked skills, or pass {"names": ["api-design"]})
+// Request (default: hides up_to_date list; pass {"include_up_to_date": true} to include it)
 {}
 ```
 
@@ -664,6 +679,13 @@ python3 benchmarks/run_eval.py \
   --binary "$HOME/.local/bin/skillrouter" \
   --skills-dir /path/to/skills \
   --suite benchmarks/dev_24.jsonl
+```
+
+3. **Reproducible MCP token benchmark (`benchmarks/token_bench.py`):**
+   - Spins up a self-contained 20-skill fixture backed by local Git repos (zero network access), exercises `initialize` + `tools/list`, `search_skills`, `read_skill` (first + repeat + optional huge-skill `toc_only`/`section`), `check_updates`, and `install_skill` over real stdio JSON-RPC, and compares against [`benchmarks/token_baseline_v071.json`](../benchmarks/token_baseline_v071.json):
+
+```bash
+python3 benchmarks/token_bench.py --compare benchmarks/token_baseline_v071.json
 ```
 
 ---

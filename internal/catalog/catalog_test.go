@@ -3,6 +3,7 @@ package catalog
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -192,5 +193,113 @@ func TestProgressiveDisclosureSummaryAssetsAndPagedRead(t *testing.T) {
 	}
 	if paged.Path != "references/STYLE_BIBLE.md" || paged.StartLine != 10 || paged.EndLine != 25 || paged.TotalLines != 500 || !paged.Truncated {
 		t.Fatalf("unexpected paged result: %+v", paged)
+	}
+}
+
+func TestContentHashAndRepresentationHash(t *testing.T) {
+	root := t.TempDir()
+	writeSkill(t, root, "demo", "Demo skill", "# Title\n\nBody text.")
+	snap, err := Load([]string{root}, DefaultMaxFileBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := snap.Skills["demo"]
+	if len(sk.ContentHash()) != 16 {
+		t.Fatalf("expected 16-char ContentHash, got %q", sk.ContentHash())
+	}
+	if sk.ContentHash() != sk.Fingerprint[:16] {
+		t.Fatalf("expected ContentHash %q to equal Fingerprint prefix %q", sk.ContentHash(), sk.Fingerprint[:16])
+	}
+	// Fallback when Fingerprint is empty (e.g. synthetic Skill)
+	synth := Skill{Name: "s", Body: "hello"}
+	if len(synth.ContentHash()) != 16 {
+		t.Fatalf("expected 16-char fallback ContentHash, got %q", synth.ContentHash())
+	}
+	tocH := RepresentationHash("toc", sk.ContentHash())
+	secH := RepresentationHash("section:Title", "# Title")
+	if tocH == sk.ContentHash() || secH == sk.ContentHash() || tocH == secH {
+		t.Fatalf("expected distinct representation hashes, got full=%s toc=%s sec=%s", sk.ContentHash(), tocH, secH)
+	}
+}
+
+func TestParseSectionsAndExtractSection(t *testing.T) {
+	body := strings.Join([]string{
+		"# Main Guide",
+		"",
+		"Intro paragraph.",
+		"",
+		"## Setup ##",
+		"",
+		"```bash",
+		"# Not a heading inside backticks",
+		"echo ok",
+		"```",
+		"",
+		"~~~python",
+		"## Not a heading inside tildes",
+		"~~~",
+		"",
+		"### Prerequisites",
+		"",
+		"- Go 1.25+",
+		"",
+		"## Incident Response",
+		"",
+		"Mitigate first.",
+		"",
+		"### Escalation Path",
+		"",
+		"Page on-call.",
+		"",
+		"## Appendix",
+		"",
+		"Reference notes.",
+	}, "\n")
+
+	sections, total := ParseSections(body)
+	if total != 30 {
+		t.Fatalf("expected 30 lines, got %d", total)
+	}
+	wantHeadings := []string{"Main Guide", "Setup", "Prerequisites", "Incident Response", "Escalation Path", "Appendix"}
+	if len(sections) != len(wantHeadings) {
+		t.Fatalf("expected %d sections (ignoring fenced comments), got %+v", len(wantHeadings), sections)
+	}
+	for i, want := range wantHeadings {
+		if sections[i].Heading != want {
+			t.Fatalf("section[%d] heading=%q want=%q", i, sections[i].Heading, want)
+		}
+	}
+
+	// Exact match (case-insensitive, with optional leading ##) includes nested ### subsection.
+	sec, content, totalLines, err := ExtractSection(body, "## incident response")
+	if err != nil {
+		t.Fatalf("ExtractSection failed: %v", err)
+	}
+	if sec.Heading != "Incident Response" || sec.StartLine != 20 || sec.EndLine != 26 || totalLines != 30 {
+		t.Fatalf("unexpected section metadata: %+v total=%d", sec, totalLines)
+	}
+	if !strings.Contains(content, "Mitigate first.") || !strings.Contains(content, "### Escalation Path") || strings.Contains(content, "## Appendix") {
+		t.Fatalf("unexpected section content:\n%s", content)
+	}
+
+	// Unique substring fallback
+	subSec, subContent, _, err := ExtractSection(body, "escalation")
+	if err != nil || subSec.Heading != "Escalation Path" || !strings.Contains(subContent, "Page on-call.") {
+		t.Fatalf("substring section match failed: sec=%+v content=%q err=%v", subSec, subContent, err)
+	}
+
+	// Missing section returns helpful error listing available sections
+	if _, _, _, err := ExtractSection(body, "nonexistent"); err == nil || !strings.Contains(err.Error(), "Incident Response") {
+		t.Fatalf("expected helpful not-found error, got %v", err)
+	}
+
+	// Ambiguous substring returns helpful error
+	if _, _, _, err := ExtractSection(body, "e"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguity error, got %v", err)
+	}
+
+	// Headingless doc
+	if _, _, _, err := ExtractSection("plain text only", "intro"); err == nil {
+		t.Fatal("expected error for headingless body")
 	}
 }

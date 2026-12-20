@@ -176,7 +176,7 @@ type scoredDoc struct {
 
 func (i *Index) Search(query string, limit int) ([]Candidate, string, string, error) {
 	if limit <= 0 {
-		limit = 5
+		limit = 3
 	}
 	if limit > 20 {
 		limit = 20

@@ -446,16 +446,61 @@ func parseSkillctlCheckUpdatesJSON(raw string) (checkUpdatesOutput, error) {
 	if rep.Status == "" {
 		return rep, errors.New("unexpected JSON output from skillctl check-updates: missing status")
 	}
-	if rep.Updates == nil {
-		rep.Updates = []updateSkillEntry{}
-	}
-	if rep.UpToDate == nil {
-		rep.UpToDate = []upToDateSkillEntry{}
-	}
-	if rep.Errors == nil {
-		rep.Errors = []updateErrorEntry{}
-	}
 	return rep, nil
+}
+
+func compactCheckUpdatesReport(rep checkUpdatesOutput, includeUpToDate bool) checkUpdatesOutput {
+	if len(rep.Updates) == 0 {
+		rep.Updates = nil
+	} else {
+		for i := range rep.Updates {
+			u := &rep.Updates[i]
+			if u.Path == u.Name {
+				u.Path = ""
+			}
+			if u.Source == u.RepoURL {
+				u.Source = ""
+			}
+			if u.HistoryStatus == "ok" {
+				u.HistoryStatus = ""
+			}
+			if !u.SkillMDChanged && (u.SkillMDDiffStats == nil || (u.SkillMDDiffStats.Added == 0 && u.SkillMDDiffStats.Removed == 0)) {
+				u.SkillMDDiffStats = nil
+			}
+			for j := range u.Commits {
+				c := &u.Commits[j]
+				if c.SHA != "" && c.ShortSHA != "" && strings.HasPrefix(c.SHA, c.ShortSHA) {
+					c.ShortSHA = ""
+				}
+			}
+		}
+	}
+
+	var conflicts []upToDateSkillEntry
+	for i := range rep.UpToDate {
+		item := &rep.UpToDate[i]
+		if item.OldSHA != "" && item.OldSHA == item.LatestSHA {
+			item.OldSHA = ""
+		}
+		if item.LocalConflict {
+			conflicts = append(conflicts, *item)
+		}
+	}
+
+	if includeUpToDate {
+		if len(rep.UpToDate) == 0 {
+			rep.UpToDate = nil
+		}
+		rep.UpToDateConflicts = nil
+	} else {
+		rep.UpToDate = nil
+		rep.UpToDateConflicts = conflicts
+	}
+
+	if len(rep.Errors) == 0 {
+		rep.Errors = nil
+	}
+	return rep
 }
 
 func skillctlStateDir() (string, error) {

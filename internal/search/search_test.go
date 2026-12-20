@@ -169,6 +169,43 @@ func TestAliasIDFCapPreventsFirebaseHijackAndKeywordsMatch(t *testing.T) {
 	}
 }
 
+func TestSearchDefaultLimitIsThree(t *testing.T) {
+	skills := map[string]catalog.Skill{}
+	names := make([]string, 0, 26)
+	for n := 0; n < 10; n++ {
+		id := "api-helper-" + string(rune('a'+n))
+		skills[id] = catalog.Skill{
+			Name:        id,
+			Description: "Design REST API endpoints with pagination and structured error responses.",
+		}
+		names = append(names, id)
+	}
+	// Add unrelated corpus entries so REST/API terms have realistic IDF.
+	for n := 0; n < 16; n++ {
+		id := "unrelated-domain-" + string(rune('a'+n))
+		skills[id] = catalog.Skill{
+			Name:        id,
+			Description: "Manage Kubernetes cluster telemetry, container storage, and audio mastering.",
+		}
+		names = append(names, id)
+	}
+	idx, err := New(&catalog.Snapshot{Skills: skills, Names: names}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def, _, _, err := idx.Search("REST API pagination error", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(def) != 3 {
+		t.Fatalf("expected default limit=3 results, got %d", len(def))
+	}
+	five, _, _, err := idx.Search("REST API pagination error", 5)
+	if err != nil || len(five) != 5 {
+		t.Fatalf("expected explicit limit=5 results, got %d err=%v", len(five), err)
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

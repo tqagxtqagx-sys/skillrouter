@@ -830,3 +830,205 @@ func TestMCPCheckUpdatesAndHealthUpdateCheckDue(t *testing.T) {
 	cancel()
 	<-errCh
 }
+
+func TestMCPCheckUpdatesHidesUpToDateByDefaultAndSurfacesConflicts(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+	t.Setenv("SKILLCTL_ALLOW_LOCAL_GIT_REPOS", "1")
+
+	upstream := filepath.Join(tmp, "upstream")
+	if err := os.MkdirAll(upstream, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, upstream, "init", "-b", "main")
+	runGit(t, upstream, "config", "user.name", "tester")
+	runGit(t, upstream, "config", "user.email", "tester@example.com")
+
+	// Three skills in one upstream repo:
+	// - alpha: gets an upstream ref-only update (SKILL.md unchanged -> zero diff stats omitted)
+	// - beta: stays up-to-date and clean locally
+	// - gamma: stays up-to-date upstream, but edited locally (local_conflict=true)
+	writeTestSkill(t, filepath.Join(upstream, "skills", "alpha"), "alpha", "Alpha skill", "# Alpha v1")
+	if err := os.MkdirAll(filepath.Join(upstream, "skills", "alpha", "references"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upstream, "skills", "alpha", "references", "guide.md"), []byte("guide v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestSkill(t, filepath.Join(upstream, "skills", "beta"), "beta", "Beta skill", "# Beta v1")
+	writeTestSkill(t, filepath.Join(upstream, "skills", "gamma"), "gamma", "Gamma skill", "# Gamma v1")
+	runGit(t, upstream, "add", "-A")
+	runGit(t, upstream, "commit", "-m", "initial three skills")
+	sha1 := runGit(t, upstream, "rev-parse", "HEAD")
+
+	lib := filepath.Join(tmp, "CentralLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", lib)
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		writeTestSkill(t, filepath.Join(lib, name), name, strings.ToUpper(name[:1])+name[1:]+" skill", "# "+strings.ToUpper(name[:1])+name[1:]+" v1")
+	}
+	if err := os.MkdirAll(filepath.Join(lib, "alpha", "references"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lib, "alpha", "references", "guide.md"), []byte("guide v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "sync-all")
+
+	// Point all three skills in skills.lock.json to upstream at sha1.
+	lockPath := filepath.Join(lib, "skills.lock.json")
+	lockRaw, err := os.ReadFile(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lockDoc map[string]any
+	if err := json.Unmarshal(lockRaw, &lockDoc); err != nil {
+		t.Fatal(err)
+	}
+	skillsMap := lockDoc["skills"].(map[string]any)
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		entry := skillsMap[name].(map[string]any)
+		entry["source_type"] = "github"
+		entry["source"] = upstream
+		entry["repo_url"] = upstream
+		entry["branch"] = "main"
+		entry["subpath"] = "skills/" + name
+		entry["commit_sha"] = sha1
+	}
+	updatedLock, err := json.MarshalIndent(lockDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, append(updatedLock, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify gamma locally after lockfile sync to trigger local_conflict on an up-to-date skill.
+	writeTestSkill(t, filepath.Join(lib, "gamma"), "gamma", "Gamma skill", "# Gamma local custom edit")
+
+	// Commit upstream change affecting only alpha/references/guide.md (not alpha/SKILL.md).
+	if err := os.WriteFile(filepath.Join(upstream, "skills", "alpha", "references", "guide.md"), []byte("guide v2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, upstream, "add", "-A")
+	runGit(t, upstream, "commit", "-m", "docs(alpha): update guide")
+
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	session, cleanup := connectInMemoryMCP(t, engine)
+	defer cleanup()
+
+	// 1. Default check_updates hides up_to_date, preserves up_to_date_count, surfaces only conflicted up-to-date skill,
+	//    and omits redundant/zero fields on wire JSON.
+	defRaw, defObj := callToolRawJSON(t, session, "check_updates", map[string]any{})
+	if defObj["up_to_date_count"] != float64(2) || defObj["updates_available"] != float64(1) {
+		t.Fatalf("unexpected counts in default check_updates: %s", defRaw)
+	}
+	if _, hasUpToDate := defObj["up_to_date"]; hasUpToDate {
+		t.Fatalf("expected up_to_date hidden by default, got: %s", defRaw)
+	}
+	if strings.Contains(defRaw, `"short_sha"`) || strings.Contains(defRaw, `"skill_md_diff_stats"`) || strings.Contains(defRaw, `"local_conflict":false`) || strings.Contains(defRaw, `"errors":[]`) {
+		t.Fatalf("expected redundant/zero fields omitted from default check_updates, got: %s", defRaw)
+	}
+	conflicts, ok := defObj["up_to_date_conflicts"].([]any)
+	if !ok || len(conflicts) != 1 || conflicts[0].(map[string]any)["name"] != "gamma" {
+		t.Fatalf("expected only gamma in up_to_date_conflicts, got: %s", defRaw)
+	}
+	upd := defObj["updates"].([]any)[0].(map[string]any)
+	if upd["name"] != "alpha" {
+		t.Fatalf("expected alpha update, got %+v", upd)
+	}
+	if _, hasPath := upd["path"]; hasPath {
+		t.Fatalf("expected redundant path==name omitted, got %+v", upd)
+	}
+	if _, hasSource := upd["source"]; hasSource {
+		t.Fatalf("expected redundant source==repo_url omitted, got %+v", upd)
+	}
+	if _, hasHist := upd["history_status"]; hasHist {
+		t.Fatalf("expected default history_status=='ok' omitted, got %+v", upd)
+	}
+
+	// 2. Opt-in include_up_to_date=true returns full up_to_date list and omits up_to_date_conflicts (no duplication).
+	optRaw, optObj := callToolRawJSON(t, session, "check_updates", map[string]any{"include_up_to_date": true})
+	upList, ok := optObj["up_to_date"].([]any)
+	if !ok || len(upList) != 2 {
+		t.Fatalf("expected 2 up_to_date entries when include_up_to_date=true, got: %s", optRaw)
+	}
+	if _, hasDupConflicts := optObj["up_to_date_conflicts"]; hasDupConflicts {
+		t.Fatalf("expected up_to_date_conflicts omitted when include_up_to_date=true, got: %s", optRaw)
+	}
+
+	// 3. Empty library (0 GitHub-tracked skills) validates cleanly over MCP wire and omits empty arrays.
+	emptyLib := filepath.Join(tmp, "EmptyLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", emptyLib)
+	emptyEngine, err := NewEngine([]string{emptyLib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyEngine.SetSkillctlCommand(cmdPrefix)
+	emptySession, emptyCleanup := connectInMemoryMCP(t, emptyEngine)
+	defer emptyCleanup()
+	emptyRaw, emptyObj := callToolRawJSON(t, emptySession, "check_updates", map[string]any{})
+	if emptyObj["checked_skills"] != float64(0) || strings.Contains(emptyRaw, `"updates"`) || strings.Contains(emptyRaw, `"up_to_date"`) || strings.Contains(emptyRaw, `"errors"`) {
+		t.Fatalf("expected compact empty check_updates response, got: %s", emptyRaw)
+	}
+}
+
+func TestInstallSkillCompactWireDeduplicationAndRenamePreservation(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+
+	lib := filepath.Join(tmp, "CentralLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", lib)
+
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	src := filepath.Join(tmp, "incoming", "demo-skill")
+	writeTestSkill(t, src, "demo-skill", "Demo skill", "# Demo Body")
+
+	session, cleanup := connectInMemoryMCP(t, engine)
+	defer cleanup()
+
+	// Normal install omits duplicated original_name, folder, target_path, and default on_conflict.
+	applyRaw, applyObj := callToolRawJSON(t, session, "install_skill", map[string]any{
+		"source":  src,
+		"dry_run": false,
+	})
+	entry := applyObj["installed"].([]any)[0].(map[string]any)
+	if entry["name"] != "demo-skill" {
+		t.Fatalf("unexpected installed entry: %s", applyRaw)
+	}
+	for _, redundant := range []string{"original_name", "folder", "target_path", "renamed"} {
+		if _, exists := entry[redundant]; exists {
+			t.Fatalf("expected redundant %q omitted on normal install, got: %s", redundant, applyRaw)
+		}
+	}
+	if _, hasDefaultPolicy := applyObj["on_conflict"]; hasDefaultPolicy {
+		t.Fatalf("expected default on_conflict='skip' omitted when 0 skipped, got: %s", applyRaw)
+	}
+
+	// Conflicting rename preserves original_name, renamed=true, and non-default on_conflict="rename".
+	srcV2 := filepath.Join(tmp, "incoming-v2", "demo-skill")
+	writeTestSkill(t, srcV2, "demo-skill", "Demo skill v2", "# Demo Body v2")
+	renRaw, renObj := callToolRawJSON(t, session, "install_skill", map[string]any{
+		"source":      srcV2,
+		"dry_run":     false,
+		"on_conflict": "rename",
+	})
+	if renObj["on_conflict"] != "rename" {
+		t.Fatalf("expected on_conflict='rename' preserved, got: %s", renRaw)
+	}
+	renEntry := renObj["installed"].([]any)[0].(map[string]any)
+	if renEntry["name"] != "demo-skill-2" || renEntry["original_name"] != "demo-skill" || renEntry["renamed"] != true {
+		t.Fatalf("expected rename metadata preserved, got: %s", renRaw)
+	}
+}

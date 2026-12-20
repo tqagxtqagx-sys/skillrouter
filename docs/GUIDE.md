@@ -4,18 +4,35 @@
 
 This guide covers everything needed to operate, customize, verify, and troubleshoot **SkillRouter** (`skillrouter`, the Go MCP server) and **`skillctl`** (the Python 3.10+ stdlib lifecycle CLI).
 
+## The Essence (TL;DR)
+
+**What it is:** SkillRouter keeps your entire Agent Skill library in one folder (`~/SkillLibrary`) outside your agents' native skill folders, and serves your coding agent only the one skill a task needs, over MCP. A measured benchmark shows **~50% fewer tokens** (5,221 → 2,597) across a default workflow, with skills always delivered byte-for-byte — never summarized or compressed.
+
+**Install (about a minute):** run `npx skills add tqagxtqagx-sys/skillrouter --skill install-skillrouter`, then ask your agent to set up SkillRouter. It downloads the pinned release, verifies SHA-256, asks your consent, previews pulling your existing skills into one library (originals untouched), connects your agents, and verifies with `skillctl doctor --strict`. Manual terminal and Windows (`install.ps1`) paths are in the [README](../README.md#install-in-about-a-minute).
+
+**Daily use:** nothing to run. Your agent searches (`search_skills`), loads the exact skill (`read_skill`), and reads only needed reference lines (`read_resource`). Adding, listing, removing, and update-checking skills happen through the same 9 MCP tools or the `skillctl` CLI — always preview-first (`--dry-run` / `dry_run: true`), with backups before anything is deleted and a confirm token for removal.
+
+**How it connects:** `skillctl connect --client auto` detects Claude Code, Codex, Cursor, Gemini CLI, and Antigravity, backs up their configs, and writes the MCP server entry (the local `skillrouter` binary + your library path). Restart the agent and the tools appear. Search is local, in-memory, sub-millisecond, with Arabic/Unicode support and zero external API calls by default.
+
+**Safety rules that never change:** checksum-verified installs from pinned releases only, explicit consent before running installers, dry-run previews before pulls/connects/installs, off-tree backups before deletes, and your original skill folders are never modified by pulling.
+
+Everything below is the full detail behind this summary.
+
+---
+
 ## Contents
 
-1. [Architecture and Progressive Disclosure](#architecture-and-progressive-disclosure)
-2. [MCP Tools Reference](#mcp-tools-reference)
-3. [skillctl CLI Reference](#skillctl-cli-reference)
-4. [Safe Weekly Update Workflow](#safe-weekly-update-workflow)
-5. [Optional Auto-Ingest Watcher](#optional-auto-ingest-watcher)
-6. [Hybrid Semantic Search](#hybrid-semantic-search)
-7. [Platform Support](#platform-support)
-8. [Security Model](#security-model)
-9. [Benchmarks and Testing](#benchmarks-and-testing)
-10. [Troubleshooting](#troubleshooting)
+1. [The Essence (TL;DR)](#the-essence-tldr)
+2. [Architecture and Progressive Disclosure](#architecture-and-progressive-disclosure)
+3. [MCP Tools Reference](#mcp-tools-reference)
+4. [skillctl CLI Reference](#skillctl-cli-reference)
+5. [Safe Weekly Update Workflow](#safe-weekly-update-workflow)
+6. [Optional Auto-Ingest Watcher](#optional-auto-ingest-watcher)
+7. [Hybrid Semantic Search](#hybrid-semantic-search)
+8. [Platform Support](#platform-support)
+9. [Security Model](#security-model)
+10. [Benchmarks and Testing](#benchmarks-and-testing)
+11. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -749,6 +766,8 @@ python3 benchmarks/run_eval.py \
 ```bash
 python3 benchmarks/token_bench.py --compare benchmarks/token_baseline_v071.json
 ```
+
+   Measured v0.7.1 → v0.8.0 totals: **5,221 → 2,597 tokens (50.3% saved)** across bootstrap, search, first/repeat `read_skill`, `check_updates`, and `install_skill`; repeat reads save 89.7% via `content_hash`/`if_none_match`, and `list_skills` costs ~46.6 tokens per skill on a 20-skill page. Raw data: [`benchmarks/token_after_v080.json`](../benchmarks/token_after_v080.json).
 
 ---
 

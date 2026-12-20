@@ -18,15 +18,24 @@ import (
 
 const (
 	installSkillTimeout     = 2 * time.Minute
+	removeSkillTimeout      = 1 * time.Minute
 	checkUpdatesTimeout     = 2 * time.Minute
 	updateCheckDueThreshold = 7 * 24 * time.Hour
 	maxSubprocessBytes      = 1 << 20 // 1 MiB cap per stream
 )
 
 var (
-	validSkillNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	validGHSegmentRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
-	validGHBranchRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+	validSkillNameRe        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	validGHSegmentRe        = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	validGHBranchRe         = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$`)
+	protectedSystemDirNames = map[string]bool{
+		".system":       true,
+		"_system":       true,
+		"__system__":    true,
+		"builtin":       true,
+		"builtins":      true,
+		"system-skills": true,
+	}
 )
 
 type limitedBuffer struct {
@@ -614,4 +623,196 @@ func readUpdateCheckStatus(primaryRoot string, now time.Time) (string, bool) {
 	}
 	due := now.UTC().Sub(parsed.UTC()) >= updateCheckDueThreshold
 	return rawTS, due
+}
+
+func validateRemoveName(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("name is required")
+	}
+	if containsControlOrNul(trimmed) {
+		return "", errors.New("name contains invalid control characters")
+	}
+	if trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "/") || strings.Contains(trimmed, "\\") || hasPathTraversalSegment(trimmed) {
+		return "", fmt.Errorf("invalid skill name %q: path separators and traversal segments are not allowed", trimmed)
+	}
+	if strings.HasPrefix(trimmed, ".") || strings.HasPrefix(trimmed, "-") || strings.HasPrefix(trimmed, "_") || protectedSystemDirNames[strings.ToLower(trimmed)] {
+		return "", fmt.Errorf("refusing to remove protected or invalid skill name %q", trimmed)
+	}
+	if !validSkillNameRe.MatchString(trimmed) {
+		return "", fmt.Errorf("invalid skill name %q: only letters, digits, '.', '_', '-' are allowed", trimmed)
+	}
+	return trimmed, nil
+}
+
+func hasProtectedRelSegment(relSlash string) bool {
+	for _, seg := range strings.Split(relSlash, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." || strings.HasPrefix(seg, ".") || protectedSystemDirNames[strings.ToLower(seg)] {
+			return true
+		}
+	}
+	return false
+}
+
+// verifySafeRemovalTarget verifies that skillDir is a non-symlink directory strictly
+// beneath primaryRoot, is neither the library root nor a protected/.system path, and
+// enforces allowPlugin for skills located under _plugins/.
+func verifySafeRemovalTarget(primaryRoot, skillDir string, allowPlugin bool) (string, error) {
+	if strings.TrimSpace(primaryRoot) == "" || strings.TrimSpace(skillDir) == "" {
+		return "", errors.New("library root and skill path are required")
+	}
+	linfo, err := os.Lstat(skillDir)
+	if err != nil {
+		return "", fmt.Errorf("stat skill directory: %w", err)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("refusing to remove symlinked skill directory")
+	}
+	if !linfo.IsDir() {
+		return "", errors.New("target skill path is not a directory")
+	}
+	canonRoot, err := filepath.EvalSymlinks(primaryRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve primary library root: %w", err)
+	}
+	canonSkill, err := filepath.EvalSymlinks(skillDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve skill directory: %w", err)
+	}
+	if canonSkill == canonRoot {
+		return "", errors.New("refusing to remove library root")
+	}
+	rel, err := filepath.Rel(canonRoot, canonSkill)
+	if err != nil || filepath.IsAbs(rel) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", errors.New("refusing to remove skill outside primary library root")
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == "_plugins" {
+		return "", errors.New("refusing to remove _plugins root directory")
+	}
+	if hasProtectedRelSegment(relSlash) {
+		return "", fmt.Errorf("refusing to remove protected or system path %q", relSlash)
+	}
+	if strings.HasPrefix(relSlash, "_plugins/") && !allowPlugin {
+		return "", fmt.Errorf("skill is inside _plugins/ (%s); pass allow_plugin=true to remove it", relSlash)
+	}
+	return relSlash, nil
+}
+
+type skillctlRemoveReport struct {
+	Status          string   `json:"status"`
+	DryRun          bool     `json:"dry_run"`
+	Name            string   `json:"name"`
+	Path            string   `json:"path"`
+	Scope           string   `json:"scope"`
+	LibraryRoot     string   `json:"library_root"`
+	Files           []string `json:"files"`
+	FileCount       int      `json:"file_count"`
+	FilesTruncated  bool     `json:"files_truncated"`
+	BackupPath      string   `json:"backup_path"`
+	StaleRoutingRef bool     `json:"stale_routing_ref"`
+}
+
+func parseSkillctlRemoveJSON(raw string) (skillctlRemoveReport, error) {
+	var rep skillctlRemoveReport
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return rep, errors.New("empty JSON output from skillctl remove")
+	}
+	if err := json.Unmarshal([]byte(trimmed), &rep); err != nil {
+		return rep, fmt.Errorf("parse skillctl remove output: %w", err)
+	}
+	if rep.Status == "" {
+		return rep, errors.New("unexpected JSON output from skillctl remove: missing status")
+	}
+	return rep, nil
+}
+
+type lockSkillMeta struct {
+	SourceType string `json:"source_type"`
+	Source     string `json:"source"`
+	RepoURL    string `json:"repo_url"`
+	Scope      string `json:"scope"`
+}
+
+type lockFileDoc struct {
+	Skills map[string]lockSkillMeta `json:"skills"`
+}
+
+// readLockfileSources reads optional skills.lock.json metadata across roots (first root wins).
+func readLockfileSources(roots []string) map[string]lockSkillMeta {
+	out := map[string]lockSkillMeta{}
+	for _, root := range roots {
+		data, err := os.ReadFile(filepath.Join(root, "skills.lock.json"))
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		var doc lockFileDoc
+		if err := json.Unmarshal(data, &doc); err != nil {
+			continue
+		}
+		for name, meta := range doc.Skills {
+			if _, exists := out[name]; !exists {
+				out[name] = meta
+			}
+		}
+	}
+	return out
+}
+
+func matchesSourceFilter(filter string, meta lockSkillMeta, isPlugin bool) bool {
+	q := strings.ToLower(strings.TrimSpace(filter))
+	if q == "" {
+		return true
+	}
+	st := strings.ToLower(strings.TrimSpace(meta.SourceType))
+	if st == "" {
+		if isPlugin {
+			st = "plugin"
+		} else {
+			st = "local"
+		}
+	}
+	scope := strings.ToLower(strings.TrimSpace(meta.Scope))
+	if scope == "" {
+		if isPlugin {
+			scope = "plugin"
+		} else {
+			scope = "personal"
+		}
+	}
+	if st == q || scope == q {
+		return true
+	}
+	if q == "local" && (st == "local" || st == "legacy-local") {
+		return true
+	}
+	if q == "plugin" && (st == "plugin" || st == "plugin-sync") {
+		return true
+	}
+	if meta.Source != "" && strings.Contains(strings.ToLower(meta.Source), q) {
+		return true
+	}
+	if meta.RepoURL != "" && strings.Contains(strings.ToLower(meta.RepoURL), q) {
+		return true
+	}
+	return false
+}
+
+func compactSourceLabel(meta lockSkillMeta, isPlugin bool) string {
+	st := strings.TrimSpace(meta.SourceType)
+	switch strings.ToLower(st) {
+	case "", "legacy-local":
+		if isPlugin {
+			return "plugin"
+		}
+		return "local"
+	case "plugin-sync":
+		return "plugin"
+	default:
+		return st
+	}
 }

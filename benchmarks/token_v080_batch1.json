@@ -1,0 +1,146 @@
+{
+  "label": "v0.8.0-batch1",
+  "server_version": "0.7.2",
+  "tokenizer": "ceil(chars/4)",
+  "fixture": {
+    "skills": 20,
+    "tracked_github_skills": 20,
+    "updates_available": 1,
+    "up_to_date_skills": 19,
+    "search_queries": 3,
+    "read_skills": [
+      "api-design",
+      "db-migration-safe"
+    ],
+    "huge_skill": "platform-architecture-handbook"
+  },
+  "scenarios": {
+    "mcp_bootstrap": {
+      "instructions_chars": 672,
+      "instructions_est_tokens": 168,
+      "tool_defs_chars": 4289,
+      "tool_defs_est_tokens": 1073,
+      "tools_list_full_chars": 12649,
+      "chars": 4961,
+      "est_tokens": 1241
+    },
+    "search_skills": {
+      "runs": [
+        {
+          "query": "REST API design pagination error handling",
+          "candidates": 3,
+          "top1": "api-error-handling",
+          "chars": 564,
+          "est_tokens": 141
+        },
+        {
+          "query": "code review pull request security diff",
+          "candidates": 3,
+          "top1": "code-review",
+          "chars": 554,
+          "est_tokens": 139
+        },
+        {
+          "query": "database schema migration zero downtime",
+          "candidates": 3,
+          "top1": "schema-zero-downtime",
+          "chars": 553,
+          "est_tokens": 139
+        }
+      ],
+      "chars": 1671,
+      "est_tokens": 419
+    },
+    "read_skill_first_load": {
+      "runs": [
+        {
+          "skill": "api-design",
+          "chars": 1127,
+          "est_tokens": 282,
+          "instructions_chars": 980,
+          "has_content_hash": true
+        },
+        {
+          "skill": "db-migration-safe",
+          "chars": 476,
+          "est_tokens": 119,
+          "instructions_chars": 387,
+          "has_content_hash": true
+        }
+      ],
+      "chars": 1603,
+      "est_tokens": 401
+    },
+    "read_skill_repeat_load": {
+      "runs": [
+        {
+          "skill": "api-design",
+          "used_if_none_match": true,
+          "not_modified": true,
+          "chars": 75,
+          "est_tokens": 19
+        },
+        {
+          "skill": "db-migration-safe",
+          "used_if_none_match": true,
+          "not_modified": true,
+          "chars": 82,
+          "est_tokens": 21
+        }
+      ],
+      "chars": 157,
+      "est_tokens": 40
+    },
+    "read_skill_huge_optional_section": {
+      "mode": "toc_only+section",
+      "toc_chars": 1526,
+      "section_chars": 1841,
+      "chars": 3367,
+      "est_tokens": 843,
+      "default_full_instructions_chars": 13709,
+      "default_full_chars": 13940,
+      "default_full_est_tokens": 3485
+    },
+    "check_updates": {
+      "checked_skills": 20,
+      "updates_available": 1,
+      "up_to_date_count": 19,
+      "up_to_date_items_returned": 0,
+      "chars": 1430,
+      "est_tokens": 358
+    },
+    "install_flow": {
+      "preview_chars": 298,
+      "preview_est_tokens": 75,
+      "apply_chars": 252,
+      "apply_est_tokens": 63,
+      "chars": 550,
+      "est_tokens": 138
+    },
+    "list_skills": {
+      "default_page": {
+        "skills_returned": 20,
+        "total": 20,
+        "max_description_chars": 160,
+        "chars": 3732,
+        "est_tokens": 933,
+        "avg_tokens_per_skill": 46.6
+      },
+      "filtered_page": {
+        "prefix": "api-",
+        "limit": 5,
+        "skills_returned": 5,
+        "total": 6,
+        "truncated": true,
+        "chars": 961,
+        "est_tokens": 241
+      },
+      "chars": 3732,
+      "est_tokens": 933
+    }
+  },
+  "combined_default_workflow": {
+    "chars": 10372,
+    "est_tokens": 2597
+  }
+}

@@ -657,6 +657,46 @@ def run_benchmark(binary: Path, skillctl_path: Path, label: str) -> dict[str, An
                 "est_tokens": est_tokens(chk_text),
             }
 
+            # 3b. list_skills (compact paginated listing when supported; measured on 20-skill fixture)
+            tool_names = {t.get("name") for t in client.tools}
+            list_skills_res: dict[str, Any] | None = None
+            if "list_skills" in tool_names:
+                ls_all_parsed, ls_all_text = client.call_tool("list_skills", {})
+                ls_all_items = ls_all_parsed.get("skills") or []
+                assert len(ls_all_items) == 20, f"expected 20 skills in default list_skills, got {len(ls_all_items)}"
+                assert ls_all_parsed.get("total") == 20
+                max_desc_len = max((len(it.get("description", "")) for it in ls_all_items), default=0)
+                assert max_desc_len <= 160, f"description exceeded 160 chars: {max_desc_len}"
+
+                ls_filt_parsed, ls_filt_text = client.call_tool(
+                    "list_skills", {"prefix": "api-", "limit": 5}
+                )
+                ls_filt_items = ls_filt_parsed.get("skills") or []
+                assert len(ls_filt_items) == 5 and ls_filt_parsed.get("total") == 6
+                assert ls_filt_parsed.get("truncated") is True and ls_filt_parsed.get("next_offset") == 5
+
+                list_skills_res = {
+                    "default_page": {
+                        "skills_returned": len(ls_all_items),
+                        "total": ls_all_parsed.get("total"),
+                        "max_description_chars": max_desc_len,
+                        "chars": len(ls_all_text),
+                        "est_tokens": est_tokens(ls_all_text),
+                        "avg_tokens_per_skill": round(est_tokens(ls_all_text) / len(ls_all_items), 1),
+                    },
+                    "filtered_page": {
+                        "prefix": "api-",
+                        "limit": 5,
+                        "skills_returned": len(ls_filt_items),
+                        "total": ls_filt_parsed.get("total"),
+                        "truncated": ls_filt_parsed.get("truncated"),
+                        "chars": len(ls_filt_text),
+                        "est_tokens": est_tokens(ls_filt_text),
+                    },
+                    "chars": len(ls_all_text),
+                    "est_tokens": est_tokens(ls_all_text),
+                }
+
             # 4. install_skill flow (default dry_run=true preview + explicit dry_run=false apply)
             prev_parsed, prev_text = client.call_tool(
                 "install_skill", {"source": str(paths["candidate_dir"])}
@@ -693,6 +733,38 @@ def run_benchmark(binary: Path, skillctl_path: Path, label: str) -> dict[str, An
                 + install_res["est_tokens"]
             )
 
+            scenarios: dict[str, Any] = {
+                "mcp_bootstrap": {
+                    "instructions_chars": len(instructions_text),
+                    "instructions_est_tokens": est_tokens(instructions_text),
+                    "tool_defs_chars": len(tool_defs_text),
+                    "tool_defs_est_tokens": est_tokens(tool_defs_text),
+                    "tools_list_full_chars": len(full_tools_list_text),
+                    "chars": bootstrap_chars,
+                    "est_tokens": bootstrap_tokens,
+                },
+                "search_skills": {
+                    "runs": search_runs,
+                    "chars": search_total_chars,
+                    "est_tokens": search_total_tokens,
+                },
+                "read_skill_first_load": {
+                    "runs": first_loads,
+                    "chars": read_first_chars,
+                    "est_tokens": read_first_tokens,
+                },
+                "read_skill_repeat_load": {
+                    "runs": repeat_loads,
+                    "chars": read_repeat_chars,
+                    "est_tokens": read_repeat_tokens,
+                },
+                "read_skill_huge_optional_section": huge_targeted,
+                "check_updates": check_updates_res,
+                "install_flow": install_res,
+            }
+            if list_skills_res is not None:
+                scenarios["list_skills"] = list_skills_res
+
             return {
                 "label": label,
                 "server_version": server_info.get("version", "unknown"),
@@ -706,35 +778,7 @@ def run_benchmark(binary: Path, skillctl_path: Path, label: str) -> dict[str, An
                     "read_skills": read_targets,
                     "huge_skill": huge_name,
                 },
-                "scenarios": {
-                    "mcp_bootstrap": {
-                        "instructions_chars": len(instructions_text),
-                        "instructions_est_tokens": est_tokens(instructions_text),
-                        "tool_defs_chars": len(tool_defs_text),
-                        "tool_defs_est_tokens": est_tokens(tool_defs_text),
-                        "tools_list_full_chars": len(full_tools_list_text),
-                        "chars": bootstrap_chars,
-                        "est_tokens": bootstrap_tokens,
-                    },
-                    "search_skills": {
-                        "runs": search_runs,
-                        "chars": search_total_chars,
-                        "est_tokens": search_total_tokens,
-                    },
-                    "read_skill_first_load": {
-                        "runs": first_loads,
-                        "chars": read_first_chars,
-                        "est_tokens": read_first_tokens,
-                    },
-                    "read_skill_repeat_load": {
-                        "runs": repeat_loads,
-                        "chars": read_repeat_chars,
-                        "est_tokens": read_repeat_tokens,
-                    },
-                    "read_skill_huge_optional_section": huge_targeted,
-                    "check_updates": check_updates_res,
-                    "install_flow": install_res,
-                },
+                "scenarios": scenarios,
                 "combined_default_workflow": {
                     "chars": combined_chars,
                     "est_tokens": combined_tokens,
@@ -785,6 +829,24 @@ def format_comparison_markdown(before: dict[str, Any], after: dict[str, Any]) ->
     lines.append(
         f"| *Optional huge skill (`toc_only` + `section`, opt-in only)* | *{bh:,} tok* | *{ah:,} tok* | *{hsign}{hd:,} tok* | *{hpct:.1f}%* |"
     )
+
+    if "list_skills" in after.get("scenarios", {}):
+        al = after["scenarios"]["list_skills"]
+        al_tok = al["default_page"]["est_tokens"]
+        al_avg = al["default_page"]["avg_tokens_per_skill"]
+        af_tok = al["filtered_page"]["est_tokens"]
+        if "list_skills" in before.get("scenarios", {}):
+            bl_tok = before["scenarios"]["list_skills"]["default_page"]["est_tokens"]
+            ld = al_tok - bl_tok
+            lpct = ((bl_tok - al_tok) / bl_tok * 100.0) if bl_tok else 0.0
+            lsign = "+" if ld > 0 else ""
+            lines.append(
+                f"| *`list_skills` (20 skills page; `{al_avg}` tok/skill)* | *{bl_tok:,} tok* | *{al_tok:,} tok* | *{lsign}{ld:,} tok* | *{lpct:.1f}%* |"
+            )
+        else:
+            lines.append(
+                f"| *`list_skills` (new: 20-skill page `{al_avg}` tok/skill; `prefix=api-` 5-item page `{af_tok}` tok)* | *N/A* | *{al_tok:,} tok* | *—* | *—* |"
+            )
     return "\n".join(lines)
 
 

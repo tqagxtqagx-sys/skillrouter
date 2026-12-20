@@ -86,7 +86,7 @@ SkillRouter also registers an MCP resource at `skillrouter://find-skills` contai
 
 ## MCP Tools Reference
 
-SkillRouter exposes **7 MCP tools** over stdio. All examples below use the sample skills bundled in [`examples/`](../examples/) (`api-design` and `code-review`).
+SkillRouter exposes **9 MCP tools** over stdio. All examples below use the sample skills bundled in [`examples/`](../examples/) (`api-design` and `code-review`).
 
 ### 1. `search_skills`
 
@@ -234,6 +234,44 @@ Force an immediate full rescan of all configured `--skills-dir` roots and rebuil
 
 - **Arguments:** none (`{}`).
 - **Response fields:** `status` (`"ok"`), `skills` (integer count), `mode` (`"lexical"` or `"hybrid"`).
+
+### 8. `list_skills`
+
+Compact paginated listing of indexed skills with optional name-prefix and source filters (each description is hard-capped at `≤160` Unicode characters).
+
+- **Arguments:**
+  - `limit` (`integer`, optional): Max skills per page (default `30`, hard cap `100`).
+  - `offset` (`integer`, optional, default `0`): 0-based pagination offset.
+  - `prefix` (`string`, optional): Case-insensitive skill name prefix filter (e.g., `"api-"`).
+  - `source` (`string`, optional): Filter by source type (`"github"`, `"local"`, `"migrated"`, `"plugin"`, `"personal"`) or repo/source substring.
+- **Response fields:** `skills` (`[{ name, description, source }]`), `total`, plus optional `offset`, `truncated`, `next_offset`, `stale`, `degraded_reason`.
+- **Annotations:** `readOnlyHint: true`, `idempotentHint: true`.
+
+```json
+// Request
+{ "prefix": "api-", "limit": 30, "offset": 0 }
+```
+
+### 9. `remove_skill`
+
+Two-step safe skill removal from the primary central SkillLibrary (`roots[0]`) with mandatory dry-run preview, per-target HMAC `confirm_token`, automatic off-tree backup snapshot before deletion, metadata sync, and instant index reload.
+
+- **Arguments:**
+  - `name` (`string`, required): Exact skill name to remove (rejects `.`, `..`, path separators, `.system`/`_system`/`builtin`, and `_plugins` root).
+  - `dry_run` (`boolean`, optional, default `true`): Preview files to remove and return `confirm_token` with 0 files modified. Pass `dry_run: false` together with the returned `confirm_token` only after explicit user confirmation.
+  - `confirm_token` (`string`, optional): Exact token returned by the `dry_run: true` preview (bound to library root, skill path, content hash, and `allow_plugin`; invalidated automatically if the skill changes on disk).
+  - `allow_plugin` (`boolean`, optional, default `false`): Required to remove a skill inside `_plugins/`.
+- **Response fields (preview):** `status` (`"dry-run"`), `dry_run`, `name`, `library_root`, `files`, `confirm_token`, `total_skills`, `message`.
+- **Response fields (apply):** `status` (`"ok"`), `name`, `library_root`, `backup_path` (restore via `skillctl backups restore latest`), `reloaded`, `total_skills`, `stale_routing_ref`, `message`.
+- **Annotations:** `destructiveHint: true`, `idempotentHint: false`.
+
+```json
+// Step 1: Preview (default dry_run=true, 0 files modified)
+{ "name": "api-design" }
+
+// Step 2: Apply after user confirmation using the returned confirm_token
+{ "name": "api-design", "dry_run": false, "confirm_token": "<token-from-preview>" }
+```
 
 ---
 

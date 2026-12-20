@@ -1207,3 +1207,206 @@ func TestInstallSkillPullFromAgentsPreservesOriginals(t *testing.T) {
 	}
 	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
 }
+
+func TestRemoveSkillDryRunConfirmTokenBackupRestoreAndProtections(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	stateDir := filepath.Join(tmp, "state")
+	t.Setenv("SKILLCTL_STATE_DIR", stateDir)
+
+	lib := filepath.Join(tmp, "CentralLib")
+	secondary := filepath.Join(tmp, "SecondaryLib")
+	runTestSkillctl(t, cmdPrefix, "init", "--library", lib)
+
+	writeTestSkill(t, filepath.Join(lib, "alpha-skill"), "alpha-skill", "Alpha skill", "# Alpha v1")
+	if err := os.WriteFile(filepath.Join(lib, "alpha-skill", "notes.md"), []byte("alpha notes\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestSkill(t, filepath.Join(lib, "beta-skill"), "beta-skill", "Beta skill", "# Beta v1")
+	writeTestSkill(t, filepath.Join(lib, "_plugins", "acme", "plug-skill"), "plug-skill", "Plugin skill", "# Plug v1")
+	writeTestSkill(t, filepath.Join(secondary, "sec-only"), "sec-only", "Secondary root skill", "# Sec")
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "sync-all")
+
+	engine, err := NewEngine([]string{lib, secondary}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	session, cleanup := connectInMemoryMCP(t, engine)
+	defer cleanup()
+
+	// Verify remove_skill registration and DestructiveHint=true.
+	toolsRes, err := session.ListTools(context.Background(), &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRemove := false
+	for _, tool := range toolsRes.Tools {
+		if tool.Name == "remove_skill" {
+			foundRemove = true
+			if tool.Annotations == nil || tool.Annotations.DestructiveHint == nil || !*tool.Annotations.DestructiveHint {
+				t.Fatalf("expected remove_skill DestructiveHint=true, got %+v", tool.Annotations)
+			}
+		}
+	}
+	if !foundRemove {
+		t.Fatal("remove_skill not registered in MCP ListTools")
+	}
+
+	// 1. Default dry_run=true previews files and returns confirm_token without deleting or taking backups.
+	prevRaw, prevObj := callToolRawJSON(t, session, "remove_skill", map[string]any{"name": "alpha-skill"})
+	if prevObj["dry_run"] != true || prevObj["status"] != "dry-run" {
+		t.Fatalf("expected dry-run preview by default, got: %s", prevRaw)
+	}
+	tokenAlpha, _ := prevObj["confirm_token"].(string)
+	if len(tokenAlpha) != 24 {
+		t.Fatalf("expected 24-char confirm_token, got %q (%s)", tokenAlpha, prevRaw)
+	}
+	if filesAny, ok := prevObj["files"].([]any); !ok || len(filesAny) != 2 {
+		t.Fatalf("expected 2 files in remove preview, got: %s", prevRaw)
+	}
+	if _, err := os.Stat(filepath.Join(lib, "alpha-skill", "SKILL.md")); err != nil {
+		t.Fatal("dry-run preview must not delete skill")
+	}
+
+	// 2. dry_run=false without confirm_token MUST fail.
+	noTokRes, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "remove_skill",
+		Arguments: map[string]any{"name": "alpha-skill", "dry_run": false},
+	})
+	if err == nil && !noTokRes.IsError {
+		t.Fatalf("expected error when confirm_token missing, got %+v", noTokRes)
+	}
+
+	// 3. Wrong confirm_token and cross-skill confirm_token MUST fail.
+	for _, bad := range []map[string]any{
+		{"name": "alpha-skill", "dry_run": false, "confirm_token": "000000000000000000000000"},
+		{"name": "beta-skill", "dry_run": false, "confirm_token": tokenAlpha},
+	} {
+		res, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+			Name:      "remove_skill",
+			Arguments: bad,
+		})
+		if err == nil && !res.IsError {
+			t.Fatalf("expected rejection for %+v, got %+v", bad, res)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(lib, "beta-skill", "SKILL.md")); err != nil {
+		t.Fatal("beta-skill must remain intact after rejected cross-skill token")
+	}
+
+	// 4. Editing SKILL.md on disk invalidates prior confirm_token even within statTTL.
+	writeTestSkill(t, filepath.Join(lib, "alpha-skill"), "alpha-skill", "Alpha skill", "# Alpha v2 edited")
+	staleRes, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "remove_skill",
+		Arguments: map[string]any{"name": "alpha-skill", "dry_run": false, "confirm_token": tokenAlpha},
+	})
+	if err == nil && !staleRes.IsError {
+		t.Fatalf("expected stale confirm_token after edit to fail, got %+v", staleRes)
+	}
+	if _, err := os.Stat(filepath.Join(lib, "alpha-skill", "SKILL.md")); err != nil {
+		t.Fatal("alpha-skill must remain intact after stale token")
+	}
+
+	// 5. Re-preview obtains fresh token; apply with confirm_token backs up, deletes, syncs, and reloads.
+	_, prevObj2 := callToolRawJSON(t, session, "remove_skill", map[string]any{"name": "alpha-skill"})
+	freshToken := prevObj2["confirm_token"].(string)
+	if freshToken == tokenAlpha {
+		t.Fatal("expected new confirm_token after SKILL.md edit")
+	}
+	appRaw, appObj := callToolRawJSON(t, session, "remove_skill", map[string]any{
+		"name":          "alpha-skill",
+		"dry_run":       false,
+		"confirm_token": freshToken,
+	})
+	if appObj["status"] != "ok" || appObj["reloaded"] != true {
+		t.Fatalf("expected successful removal and reload, got: %s", appRaw)
+	}
+	backupPath, _ := appObj["backup_path"].(string)
+	if backupPath == "" {
+		t.Fatalf("expected backup_path in remove_skill response, got: %s", appRaw)
+	}
+	if _, err := os.Stat(filepath.Join(backupPath, "files", "alpha-skill", "SKILL.md")); err != nil {
+		t.Fatalf("expected removed skill backed up at %s: %v", backupPath, err)
+	}
+	if _, err := os.Stat(filepath.Join(lib, "alpha-skill")); !os.IsNotExist(err) {
+		t.Fatal("expected alpha-skill removed from library")
+	}
+	// Reloaded index no longer serves alpha-skill and doctor --strict passes.
+	if _, _, rerr := engine.readSkill(context.Background(), nil, readSkillInput{Name: "alpha-skill"}); rerr == nil {
+		t.Fatal("expected read_skill to fail for removed alpha-skill")
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+
+	// Backup restore brings alpha-skill back cleanly with its pre-remove content.
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "backups", "restore", "latest")
+	restoredBody, err := os.ReadFile(filepath.Join(lib, "alpha-skill", "SKILL.md"))
+	if err != nil || !strings.Contains(string(restoredBody), "# Alpha v2 edited") {
+		t.Fatalf("expected alpha-skill restored from backup with v2 content: %q err=%v", string(restoredBody), err)
+	}
+	// Re-sync metadata after restoring the unsynced step-4 edit so doctor --strict is clean.
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "sync-all")
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+
+	// 6. Plugin protection: rejected without allow_plugin=true, succeeds with allow_plugin=true + preview token.
+	if _, _, err := engine.removeSkill(context.Background(), nil, removeSkillInput{Name: "plug-skill"}); err == nil {
+		t.Fatal("expected plug-skill removal preview rejected without allow_plugin=true")
+	}
+	_, plugPrev, err := engine.removeSkill(context.Background(), nil, removeSkillInput{Name: "plug-skill", AllowPlugin: true})
+	if err != nil || plugPrev.ConfirmToken == "" || plugPrev.Scope != "plugin" {
+		t.Fatalf("expected plug-skill preview with allow_plugin=true to succeed, got %+v err=%v", plugPrev, err)
+	}
+	_, plugApp, err := engine.removeSkill(context.Background(), nil, removeSkillInput{
+		Name:         "plug-skill",
+		DryRun:       boolPtr(false),
+		ConfirmToken: plugPrev.ConfirmToken,
+		AllowPlugin:  true,
+	})
+	if err != nil || plugApp.Status != "ok" {
+		t.Fatalf("expected plug-skill apply with allow_plugin=true to succeed, got %+v err=%v", plugApp, err)
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+
+	// 7. Path traversal, root, .system, flag injection, and secondary-root rejections.
+	for _, unsafe := range []string{
+		"", ".", "..", "../escape", "foo/bar", `foo\bar`,
+		".system", "_system", "__system__", "builtin", "builtins",
+		"_plugins", "--allow-plugin", "--force", "sec-only",
+	} {
+		if _, _, err := engine.removeSkill(context.Background(), nil, removeSkillInput{Name: unsafe}); err == nil {
+			t.Fatalf("expected unsafe remove target %q to be rejected", unsafe)
+		}
+	}
+	if _, err := verifySafeRemovalTarget(lib, lib, true); err == nil {
+		t.Fatal("verifySafeRemovalTarget must refuse removing library root")
+	}
+	if _, err := verifySafeRemovalTarget(lib, filepath.Join(lib, "_plugins"), true); err == nil {
+		t.Fatal("verifySafeRemovalTarget must refuse removing _plugins root")
+	}
+
+	// 8. Symlink-swap TOCTOU check: replacing skill dir with symlink after load is refused.
+	outsideTarget := filepath.Join(tmp, "outside-dir")
+	writeTestSkill(t, outsideTarget, "beta-skill", "Outside", "# Outside")
+	betaPath := filepath.Join(lib, "beta-skill")
+	_, betaPrev, err := engine.removeSkill(context.Background(), nil, removeSkillInput{Name: "beta-skill"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(betaPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideTarget, betaPath); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if _, _, err := engine.removeSkill(context.Background(), nil, removeSkillInput{
+		Name:         "beta-skill",
+		DryRun:       boolPtr(false),
+		ConfirmToken: betaPrev.ConfirmToken,
+	}); err == nil {
+		t.Fatal("expected symlinked skill directory to be refused")
+	}
+	if _, err := os.Stat(filepath.Join(outsideTarget, "SKILL.md")); err != nil {
+		t.Fatal("outside symlink target was unexpectedly modified")
+	}
+}

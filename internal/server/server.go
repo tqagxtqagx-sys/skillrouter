@@ -2,11 +2,16 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
@@ -16,14 +21,20 @@ import (
 
 var Version = "0.7.2"
 
-const defaultStatTTL = 2 * time.Second
+const (
+	defaultStatTTL         = 2 * time.Second
+	defaultListSkillsLimit = 30
+	hardMaxListSkillsLimit = 100
+	listSkillsMaxDescRunes = catalog.MaxSummaryRunes
+)
 
 const Instructions = `Progressive-disclosure Agent Skills catalogue:
 1. search_skills: task intent in user's language (English, Arabic, or domain terms).
 2. read_skill: load one SKILL.md; reuse content_hash via if_none_match on repeat reads.
 3. read_resource: fetch specific referenced files/dirs only (use start_line/end_line).
 4. install_skill: preview first (dry_run defaults to true); pass dry_run=false only after explicit user confirmation.
-5. check_updates: offer when health() reports updates_check_due=true; review diffs/conflicts before skillctl update.`
+5. check_updates: offer when health() reports updates_check_due=true; review diffs/conflicts before skillctl update.
+6. list_skills / remove_skill: browse catalogue (paginated) or preview removal (dry_run defaults to true; confirm_token required).`
 
 const findSkillsURI = "skillrouter://find-skills"
 
@@ -35,19 +46,20 @@ const findSkillsContent = `# Find skills
 4. Call read_resource with a relative path, filename, or dir ("references/") only when needed.`
 
 type Engine struct {
-	mu          sync.RWMutex
-	reloadMu    sync.Mutex
-	mutateMu    sync.Mutex
-	refreshSF   singleflight.Group
-	statTTL     time.Duration
-	lastChecked time.Time
-	nowFunc     func() time.Time
-	roots       []string
-	maxBytes    int64
-	embedder    search.Embedder
-	skillctlCmd []string
-	snapshot    *catalog.Snapshot
-	index       *search.Index
+	mu            sync.RWMutex
+	reloadMu      sync.Mutex
+	mutateMu      sync.Mutex
+	refreshSF     singleflight.Group
+	statTTL       time.Duration
+	lastChecked   time.Time
+	nowFunc       func() time.Time
+	confirmSecret [32]byte
+	roots         []string
+	maxBytes      int64
+	embedder      search.Embedder
+	skillctlCmd   []string
+	snapshot      *catalog.Snapshot
+	index         *search.Index
 }
 
 func NewEngine(roots []string, maxBytes int64, embedder search.Embedder) (*Engine, error) {
@@ -59,6 +71,9 @@ func NewEngine(roots []string, maxBytes int64, embedder search.Embedder) (*Engin
 		maxBytes: maxBytes,
 		embedder: embedder,
 		statTTL:  defaultStatTTL,
+	}
+	if _, err := rand.Read(e.confirmSecret[:]); err != nil {
+		return nil, fmt.Errorf("init confirm secret: %w", err)
 	}
 	if err := e.reloadLocked(true); err != nil {
 		return nil, err
@@ -336,17 +351,76 @@ type checkUpdatesOutput struct {
 	Errors              []updateErrorEntry   `json:"errors,omitempty"`
 }
 
+type listSkillsInput struct {
+	Limit  int    `json:"limit,omitempty" jsonschema:"Max skills (default 30, max 100)"`
+	Offset int    `json:"offset,omitempty" jsonschema:"0-based offset"`
+	Prefix string `json:"prefix,omitempty" jsonschema:"Name prefix filter"`
+	Source string `json:"source,omitempty" jsonschema:"Source filter (github, local, plugin, URL)"`
+}
+
+type listSkillEntry struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Source      string `json:"source,omitempty"`
+}
+
+type listSkillsOutput struct {
+	Skills     []listSkillEntry `json:"skills"`
+	Total      int              `json:"total"`
+	Offset     int              `json:"offset,omitempty"`
+	Truncated  bool             `json:"truncated,omitempty"`
+	NextOffset int              `json:"next_offset,omitempty"`
+	Stale      bool             `json:"stale,omitempty"`
+	Degraded   string           `json:"degraded_reason,omitempty"`
+}
+
+type removeSkillInput struct {
+	Name         string `json:"name" jsonschema:"Skill name"`
+	DryRun       *bool  `json:"dry_run,omitempty" jsonschema:"Preview only (default true)"`
+	ConfirmToken string `json:"confirm_token,omitempty" jsonschema:"Preview token (required if dry_run=false)"`
+	AllowPlugin  bool   `json:"allow_plugin,omitempty" jsonschema:"Allow _plugins/ removal"`
+}
+
+type removeSkillOutput struct {
+	Status          string   `json:"status"`
+	DryRun          bool     `json:"dry_run,omitempty"`
+	Name            string   `json:"name"`
+	Path            string   `json:"path,omitempty"`
+	Scope           string   `json:"scope,omitempty"`
+	LibraryRoot     string   `json:"library_root"`
+	Files           []string `json:"files,omitempty"`
+	FileCount       int      `json:"file_count,omitempty"`
+	FilesTruncated  bool     `json:"files_truncated,omitempty"`
+	ConfirmToken    string   `json:"confirm_token,omitempty"`
+	BackupPath      string   `json:"backup_path,omitempty"`
+	Reloaded        bool     `json:"reloaded,omitempty"`
+	TotalSkills     int      `json:"total_skills,omitempty"`
+	StaleRoutingRef bool     `json:"stale_routing_ref,omitempty"`
+	Message         string   `json:"message,omitempty"`
+}
+
 func (e *Engine) MCPServer() *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: "skillrouter", Version: Version}, &mcp.ServerOptions{Instructions: Instructions})
 	s.AddResource(&mcp.Resource{URI: findSkillsURI, Name: "find-skills", Description: "Discovery guide for SkillRouter.", MIMEType: "text/markdown"}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{{URI: findSkillsURI, MIMEType: "text/markdown", Text: findSkillsContent}}}, nil
 	})
+	destructiveTrue := true
 	mcp.AddTool(s, &mcp.Tool{Name: "search_skills", Description: "Search skills by task intent (default 3 compact matches)."}, e.searchSkills)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "list_skills",
+		Description: "List indexed skills with pagination (default 30, max 100) and optional prefix/source filters.",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+	}, e.listSkills)
 	mcp.AddTool(s, &mcp.Tool{Name: "read_skill", Description: "Load SKILL.md with content_hash (if_none_match skips unchanged reads; toc_only/section optional for huge skills)."}, e.readSkill)
 	mcp.AddTool(s, &mcp.Tool{Name: "read_resource", Description: "Read bounded lines of a skill resource or list a resource dir."}, e.readResource)
 	mcp.AddTool(s, &mcp.Tool{Name: "health", Description: "Report catalogue health, search mode, drift, and update status."}, e.health)
 	mcp.AddTool(s, &mcp.Tool{Name: "reindex", Description: "Rescan skill roots and rebuild the index."}, e.reindex)
 	mcp.AddTool(s, &mcp.Tool{Name: "install_skill", Description: "Pull a skill from GitHub, local dir/SKILL.md, or 'agents' into SkillLibrary (dry_run defaults to true; false after approval; never edits originals)."}, e.installSkill)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "remove_skill",
+		Description: "Preview or remove a skill from SkillLibrary with backup (dry_run defaults to true; confirm_token required to delete).",
+		Annotations: &mcp.ToolAnnotations{DestructiveHint: &destructiveTrue, IdempotentHint: false},
+	}, e.removeSkill)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "check_updates",
 		Description: "Read-only GitHub update check (omits up_to_date unless include_up_to_date=true).",
@@ -827,6 +901,246 @@ func (e *Engine) checkUpdates(ctx context.Context, _ *mcp.CallToolRequest, input
 		return nil, checkUpdatesOutput{}, parseErr
 	}
 	return nil, compactCheckUpdatesReport(rep, input.IncludeUpToDate), nil
+}
+
+func (e *Engine) listSkills(_ context.Context, _ *mcp.CallToolRequest, input listSkillsInput) (*mcp.CallToolResult, listSkillsOutput, error) {
+	if input.Offset < 0 {
+		return nil, listSkillsOutput{}, fmt.Errorf("offset must be non-negative")
+	}
+	limit := input.Limit
+	if limit <= 0 {
+		limit = defaultListSkillsLimit
+	}
+	if limit > hardMaxListSkillsLimit {
+		limit = hardMaxListSkillsLimit
+	}
+
+	stale, driftErr := e.ensureFresh()
+	e.mu.RLock()
+	snap := e.snapshot
+	roots := append([]string(nil), e.roots...)
+	e.mu.RUnlock()
+
+	lockMeta := readLockfileSources(roots)
+	prefixLower := strings.ToLower(strings.TrimSpace(input.Prefix))
+	sourceFilter := strings.TrimSpace(input.Source)
+
+	matched := make([]listSkillEntry, 0, len(snap.Names))
+	for _, name := range snap.Names {
+		if prefixLower != "" && !strings.HasPrefix(strings.ToLower(name), prefixLower) {
+			continue
+		}
+		sk := snap.Skills[name]
+		isPlugin := isPluginSkill(sk)
+		meta := lockMeta[name]
+		if sourceFilter != "" && !matchesSourceFilter(sourceFilter, meta, isPlugin) {
+			continue
+		}
+		desc := sk.Summary
+		if desc == "" {
+			desc = catalog.CompactSummary(sk.Description)
+		}
+		desc = clampRunes(desc, listSkillsMaxDescRunes)
+		matched = append(matched, listSkillEntry{
+			Name:        sk.Name,
+			Description: desc,
+			Source:      compactSourceLabel(meta, isPlugin),
+		})
+	}
+
+	total := len(matched)
+	offset := input.Offset
+	var page []listSkillEntry
+	truncated := false
+	nextOffset := 0
+	if offset < total {
+		end := offset + limit
+		if end > total {
+			end = total
+		} else if end < total {
+			truncated = true
+			nextOffset = end
+		}
+		page = matched[offset:end]
+	} else {
+		page = []listSkillEntry{}
+	}
+
+	out := listSkillsOutput{
+		Skills:     page,
+		Total:      total,
+		Offset:     offset,
+		Truncated:  truncated,
+		NextOffset: nextOffset,
+		Stale:      stale,
+	}
+	if driftErr != nil {
+		out.Stale = true
+		out.Degraded = "catalogue refresh failed: " + driftErr.Error()
+	}
+	return nil, out, nil
+}
+
+func isPluginSkill(sk catalog.Skill) bool {
+	if sk.Root == "" || sk.Dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(sk.Root, sk.Dir)
+	if err != nil {
+		return false
+	}
+	relSlash := filepath.ToSlash(rel)
+	return relSlash == "_plugins" || strings.HasPrefix(relSlash, "_plugins/")
+}
+
+func clampRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	if maxRunes == 1 {
+		return string(runes[:1])
+	}
+	return strings.TrimRight(string(runes[:maxRunes-1]), " \t") + "…"
+}
+
+func (e *Engine) removeConfirmToken(primaryRoot, name, relDir, contentHash string, allowPlugin bool) string {
+	mac := hmac.New(sha256.New, e.confirmSecret[:])
+	_, _ = fmt.Fprintf(mac, "%s\x00%s\x00%s\x00%s\x00%t", canonicalPath(primaryRoot), name, relDir, contentHash, allowPlugin)
+	return hex.EncodeToString(mac.Sum(nil)[:12])
+}
+
+func (e *Engine) removeSkill(ctx context.Context, _ *mcp.CallToolRequest, input removeSkillInput) (*mcp.CallToolResult, removeSkillOutput, error) {
+	if len(e.roots) == 0 {
+		return nil, removeSkillOutput{}, fmt.Errorf("no primary skills root configured")
+	}
+	cleanName, err := validateRemoveName(input.Name)
+	if err != nil {
+		return nil, removeSkillOutput{}, err
+	}
+
+	dryRun := true
+	if input.DryRun != nil {
+		dryRun = *input.DryRun
+	}
+	if !dryRun && strings.TrimSpace(input.ConfirmToken) == "" {
+		return nil, removeSkillOutput{}, fmt.Errorf("confirm_token is required when dry_run=false; run remove_skill with dry_run=true first to preview and obtain confirm_token")
+	}
+
+	cmdPrefix, err := ResolveSkillctl(e.getSkillctlCommand())
+	if err != nil {
+		return nil, removeSkillOutput{}, err
+	}
+
+	primaryRoot := e.roots[0]
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, removeSkillTimeout)
+	defer cancel()
+
+	if !dryRun {
+		e.mutateMu.Lock()
+		defer e.mutateMu.Unlock()
+		// Force stat-signature freshness check (bypassing TTL) so edits invalidate stale tokens immediately.
+		if err := e.reloadLocked(false); err != nil {
+			return nil, removeSkillOutput{}, fmt.Errorf("catalogue refresh failed: %w", err)
+		}
+	} else {
+		if _, driftErr := e.ensureFresh(); driftErr != nil {
+			return nil, removeSkillOutput{}, fmt.Errorf("catalogue refresh failed: %w", driftErr)
+		}
+	}
+
+	e.mu.RLock()
+	skill, ok := e.snapshot.Skills[cleanName]
+	e.mu.RUnlock()
+	if !ok {
+		return nil, removeSkillOutput{}, fmt.Errorf("unknown skill %q; call list_skills or search_skills first", cleanName)
+	}
+
+	relDir, err := verifySafeRemovalTarget(primaryRoot, skill.Dir, input.AllowPlugin)
+	if err != nil {
+		return nil, removeSkillOutput{}, err
+	}
+
+	expectedToken := e.removeConfirmToken(primaryRoot, skill.Name, relDir, skill.ContentHash(), input.AllowPlugin)
+	if !dryRun {
+		provided := strings.ToLower(strings.TrimSpace(input.ConfirmToken))
+		if !hmac.Equal([]byte(provided), []byte(expectedToken)) {
+			return nil, removeSkillOutput{}, fmt.Errorf("invalid or stale confirm_token; run remove_skill with dry_run=true to obtain a fresh preview token")
+		}
+	}
+
+	args := []string{"--root", primaryRoot, "remove", "--json"}
+	if input.AllowPlugin {
+		args = append(args, "--allow-plugin")
+	}
+	if dryRun {
+		args = append(args, "--dry-run")
+	}
+	args = append(args, "--", cleanName)
+
+	stdout, stderr, runErr := runSkillctl(runCtx, cmdPrefix, args)
+	if runErr != nil {
+		detail := strings.TrimSpace(stderr)
+		if detail == "" {
+			detail = strings.TrimSpace(stdout)
+		}
+		if detail == "" {
+			detail = runErr.Error()
+		}
+		return nil, removeSkillOutput{}, fmt.Errorf("remove_skill failed: %s", detail)
+	}
+
+	rep, err := parseSkillctlRemoveJSON(stdout)
+	if err != nil {
+		return nil, removeSkillOutput{}, err
+	}
+
+	out := removeSkillOutput{
+		Status:          rep.Status,
+		DryRun:          dryRun,
+		Name:            rep.Name,
+		LibraryRoot:     rep.LibraryRoot,
+		StaleRoutingRef: rep.StaleRoutingRef,
+	}
+	if rep.Path != "" && rep.Path != rep.Name {
+		out.Path = rep.Path
+	}
+	if rep.Scope == "plugin" {
+		out.Scope = rep.Scope
+	}
+
+	if dryRun {
+		out.ConfirmToken = expectedToken
+		out.Files = rep.Files
+		if rep.FilesTruncated {
+			out.FileCount = rep.FileCount
+			out.FilesTruncated = true
+		}
+	} else {
+		out.BackupPath = rep.BackupPath
+		if err := e.reload(); err != nil {
+			return nil, removeSkillOutput{}, fmt.Errorf("skill removed but index reload failed: %w", err)
+		}
+		out.Reloaded = true
+	}
+
+	e.mu.RLock()
+	if e.snapshot != nil {
+		out.TotalSkills = len(e.snapshot.Skills)
+	}
+	e.mu.RUnlock()
+
+	if dryRun {
+		out.Message = fmt.Sprintf("dry-run: would remove %q (%d file(s)); pass dry_run=false with confirm_token after user confirmation", rep.Name, rep.FileCount)
+	} else {
+		out.Message = fmt.Sprintf("removed %q (backup saved); reloaded (%d total)", rep.Name, out.TotalSkills)
+	}
+
+	return nil, out, nil
 }
 
 func (e *Engine) isStale() (bool, error) {

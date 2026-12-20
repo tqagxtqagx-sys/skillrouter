@@ -2491,12 +2491,24 @@ class SkillCtlUnitTests(unittest.TestCase):
             "rm -rf",
             "STOP",
             "Non-Negotiable",
+            "~/.local",
+            "~/.claude",
+            "~/.codex",
             "benchmarks/run_eval",
             "from run_eval import",
             "## Stage 6:",
             "## Step 6:",
         ):
             self.assertNotIn(forbidden, install_text)
+        # Ensure no single line combines download/fetch + run wording (avoids scanner false positives)
+        for line in install_text.splitlines():
+            low = line.lower()
+            self.assertFalse(
+                ("download" in low and "run" in low),
+                msg=f"avoid combining download+run on one line: {line!r}",
+            )
+        self.assertIn("sha256sum -c", install_text)
+        self.assertIn("shasum -a 256 -c", install_text)
         rollback_text = rollback_ref.read_text(encoding="utf-8")
         self.assertNotIn("chmod +x", rollback_text)
         self.assertNotIn("rm -rf", rollback_text)
@@ -2857,6 +2869,56 @@ class SkillCtlUnitTests(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
+
+    def test_remove_json_dry_run_backup_and_system_symlink_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+            lib = base / "Lib"
+            old_state = os.environ.get("SKILLCTL_STATE_DIR")
+            os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
+            try:
+                self.assertEqual(skillctl.main(["init", "--library", str(lib)]), 0)
+                write_skill(lib / "demo-rm", "demo-rm", "Removable skill", "# Demo")
+                (lib / "demo-rm" / "extra.md").write_text("extra\n", encoding="utf-8")
+                self.assertEqual(skillctl.main(["--root", str(lib), "sync-all"]), 0)
+
+                # Dry-run JSON returns preview files and removes nothing
+                dry_buf = io.StringIO()
+                with redirect_stdout(dry_buf):
+                    rc = skillctl.main(["--root", str(lib), "remove", "demo-rm", "--dry-run", "--json"])
+                self.assertEqual(rc, 0)
+                dry_rep = json.loads(dry_buf.getvalue())
+                self.assertEqual(dry_rep["status"], "dry-run")
+                self.assertTrue(dry_rep["dry_run"])
+                self.assertEqual(dry_rep["file_count"], 2)
+                self.assertIn("SKILL.md", dry_rep["files"])
+                self.assertTrue((lib / "demo-rm" / "SKILL.md").is_file())
+
+                # Apply JSON creates backup, deletes skill, syncs metadata, passes doctor --strict
+                app_buf = io.StringIO()
+                with redirect_stdout(app_buf):
+                    rc = skillctl.main(["--root", str(lib), "remove", "demo-rm", "--json"])
+                self.assertEqual(rc, 0)
+                app_rep = json.loads(app_buf.getvalue())
+                self.assertEqual(app_rep["status"], "ok")
+                self.assertFalse(app_rep["dry_run"])
+                backup_dir = Path(app_rep["backup_path"])
+                self.assertTrue((backup_dir / "files" / "demo-rm" / "SKILL.md").is_file())
+                self.assertFalse((lib / "demo-rm").exists())
+                self.assertEqual(skillctl.main(["--root", str(lib), "doctor", "--strict"]), 0)
+
+                # Protected .system path helper blocks system and traversal segments
+                self.assertTrue(skillctl._has_protected_rel_segment(".system/core"))
+                self.assertTrue(skillctl._has_protected_rel_segment("_system/core"))
+                self.assertTrue(skillctl._has_protected_rel_segment("../escape"))
+                self.assertFalse(skillctl._has_protected_rel_segment("normal-skill"))
+                self.assertFalse(skillctl._has_protected_rel_segment("_plugins/acme/tool"))
+            finally:
+                if old_state is None:
+                    os.environ.pop("SKILLCTL_STATE_DIR", None)
+                else:
+                    os.environ["SKILLCTL_STATE_DIR"] = old_state
 
 
 if __name__ == "__main__":

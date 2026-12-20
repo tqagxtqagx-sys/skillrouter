@@ -2268,8 +2268,18 @@ def cmd_add(args: argparse.Namespace) -> int:
             tmp_ctx.cleanup()
 
 
+def _has_protected_rel_segment(rel_path: str) -> bool:
+    for seg in Path(rel_path).parts:
+        if seg in {"", "."}:
+            continue
+        if seg == ".." or seg.startswith(".") or seg.lower() in MIGRATE_SYSTEM_DIR_NAMES:
+            return True
+    return False
+
+
 def cmd_remove(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
+    json_out = bool(getattr(args, "json", False))
     records, _ = scan_library(root)
     target: SkillRecord | None = None
     for rec in records:
@@ -2283,6 +2293,21 @@ def cmd_remove(args: argparse.Namespace) -> int:
 
     if target.rel_dir == "." or not target.rel_dir.strip():
         print(f"error: refusing to remove library root ({root})", file=sys.stderr)
+        return 1
+    if target.rel_dir == "_plugins":
+        print("error: refusing to remove _plugins root directory", file=sys.stderr)
+        return 1
+    if _has_protected_rel_segment(target.rel_dir):
+        print(
+            f"error: refusing to remove protected/system skill path '{target.rel_dir}'",
+            file=sys.stderr,
+        )
+        return 1
+    if target.skill_dir.is_symlink():
+        print(
+            f"error: refusing to remove symlinked skill directory '{target.skill_dir}'",
+            file=sys.stderr,
+        )
         return 1
     try:
         target_resolved = target.skill_dir.resolve()
@@ -2304,20 +2329,55 @@ def cmd_remove(args: argparse.Namespace) -> int:
         )
         return 1
 
+    preview = inspect_skill_dir(target.skill_dir)
     if args.dry_run:
-        print(f"[dry-run] would remove: {target.name} ({target.skill_dir})")
+        if json_out:
+            rep: dict[str, Any] = {
+                "status": "dry-run",
+                "dry_run": True,
+                "name": target.name,
+                "path": target.rel_dir,
+                "scope": target.scope,
+                "library_root": str(root),
+                "files": preview["files"],
+                "file_count": preview["file_count"],
+            }
+            if preview["files_truncated"]:
+                rep["files_truncated"] = True
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+        else:
+            print(f"[dry-run] would remove: {target.name} ({target.skill_dir})")
         return 0
 
-    create_backup_snapshot(root, f"remove-{target.name}", rel_paths=[target.rel_dir])
+    backup_path = create_backup_snapshot(root, f"remove-{target.name}", rel_paths=[target.rel_dir])
     shutil.rmtree(target.skill_dir)
     sync_metadata_files(root, take_backup=False)
-    print(f"removed: {target.name} ({target.rel_dir})")
     stale_refs = find_stale_routing_references(root)
-    if target.name in stale_refs:
+    stale_ref = target.name in stale_refs
+    if json_out:
         print(
-            f"note: '{target.name}' is still referenced in a curated table of ROUTING.md; update that row when ready.",
-            file=sys.stderr,
+            json.dumps(
+                {
+                    "status": "ok",
+                    "dry_run": False,
+                    "name": target.name,
+                    "path": target.rel_dir,
+                    "scope": target.scope,
+                    "library_root": str(root),
+                    "backup_path": str(backup_path),
+                    "stale_routing_ref": stale_ref,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
         )
+    else:
+        print(f"removed: {target.name} ({target.rel_dir})")
+        if stale_ref:
+            print(
+                f"note: '{target.name}' is still referenced in a curated table of ROUTING.md; update that row when ready.",
+                file=sys.stderr,
+            )
     return 0
 
 
@@ -3959,7 +4019,7 @@ def cmd_backups(args: argparse.Namespace) -> int:
     broot = state_backup_root(root)
     snaps = sorted(
         (d for d in broot.iterdir() if d.is_dir() and (d / "manifest.json").is_file()),
-        key=lambda p: p.name,
+        key=lambda p: ((p / "manifest.json").stat().st_mtime_ns, p.name),
         reverse=True,
     )
     if args.backups_action == "list":
@@ -6600,6 +6660,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm.add_argument("name", help="Skill name or folder path")
     p_rm.add_argument("--allow-plugin", action="store_true", help="Allow removing a skill under _plugins/")
     p_rm.add_argument("--dry-run", action="store_true", help="Preview removal without deleting files")
+    p_rm.add_argument("--json", action="store_true", help="Output JSON summary")
     p_rm.set_defaults(func=cmd_remove)
 
     # list

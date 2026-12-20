@@ -167,7 +167,13 @@ func callToolRawJSON(t *testing.T, session *mcp.ClientSession, name string, args
 		t.Fatalf("CallTool(%s) rpc error: %v", name, err)
 	}
 	if res.IsError {
-		t.Fatalf("CallTool(%s) tool error: %+v", name, res)
+		var errText string
+		for _, item := range res.Content {
+			if tc, ok := item.(*mcp.TextContent); ok {
+				errText += tc.Text
+			}
+		}
+		t.Fatalf("CallTool(%s) tool error: %s", name, errText)
 	}
 	var raw string
 	for _, item := range res.Content {
@@ -488,5 +494,163 @@ func TestCompactHealthWireOmitsFalseBooleans(t *testing.T) {
 	rawDue, dueObj := callToolRawJSON(t, session, "health", map[string]any{})
 	if dueObj["updates_check_due"] != true {
 		t.Fatalf("expected updates_check_due=true after 8 days, got %s", rawDue)
+	}
+}
+
+func TestListSkillsPaginationFiltersAnd160CharCapOverMCP(t *testing.T) {
+	root := t.TempDir()
+	longDesc := strings.Repeat("Detailed technical workflow covering architecture, security, observability, and deployment validation across production microservices. ", 3)
+
+	// Create 35 skills: 6 api-* skills, 28 general skills (one with a >300-char description), and 1 _plugins skill.
+	for i := 1; i <= 6; i++ {
+		name := fmt.Sprintf("api-tool-%02d", i)
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := fmt.Sprintf("---\nname: %s\ndescription: REST API helper %d.\n---\n\n# %s\n", name, i, name)
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 28; i++ {
+		name := fmt.Sprintf("gen-skill-%02d", i)
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		desc := fmt.Sprintf("General helper skill %d.", i)
+		if i == 1 {
+			desc = longDesc
+		}
+		content := fmt.Sprintf("---\nname: %s\ndescription: %q\n---\n\n# %s\n", name, desc, name)
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plugDir := filepath.Join(root, "_plugins", "acme", "plug-helper")
+	if err := os.MkdirAll(plugDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(plugDir, "SKILL.md"), []byte("---\nname: plug-helper\ndescription: Plugin workflow helper.\n---\n\n# Plugin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a skills.lock.json recording GitHub provenance for api-tool-01 and local for api-tool-02.
+	lockDoc := `{
+  "schema_version": 1,
+  "skills": {
+    "api-tool-01": {"source_type": "github", "source": "https://github.com/example-org/api-skills", "repo_url": "https://github.com/example-org/api-skills.git", "scope": "personal"},
+    "api-tool-02": {"source_type": "local", "scope": "personal"},
+    "plug-helper": {"source_type": "plugin-sync", "scope": "plugin"}
+  }
+}`
+	if err := os.WriteFile(filepath.Join(root, "skills.lock.json"), []byte(lockDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	engine, err := NewEngine([]string{root}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, cleanup := connectInMemoryMCP(t, engine)
+	defer cleanup()
+
+	// Verify tool annotations declare read-only & idempotent.
+	toolsRes, err := session.ListTools(context.Background(), &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundList := false
+	for _, tool := range toolsRes.Tools {
+		if tool.Name == "list_skills" {
+			foundList = true
+			if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || !tool.Annotations.IdempotentHint {
+				t.Fatalf("expected list_skills ReadOnlyHint+IdempotentHint, got %+v", tool.Annotations)
+			}
+		}
+	}
+	if !foundList {
+		t.Fatal("list_skills not registered in MCP ListTools")
+	}
+
+	// 1. Default page: limit=30, offset=0 omitted, truncated=true, next_offset=30, all descriptions <= 160 runes.
+	p1Raw, p1Obj := callToolRawJSON(t, session, "list_skills", map[string]any{})
+	p1Skills := p1Obj["skills"].([]any)
+	if len(p1Skills) != 30 || p1Obj["total"] != float64(35) || p1Obj["truncated"] != true || p1Obj["next_offset"] != float64(30) {
+		t.Fatalf("unexpected page 1 list_skills: %s", p1Raw)
+	}
+	if strings.Contains(p1Raw, `"offset"`) {
+		t.Fatalf("expected offset=0 omitted on page 1, got: %s", p1Raw)
+	}
+	for _, rawItem := range p1Skills {
+		item := rawItem.(map[string]any)
+		desc := item["description"].(string)
+		if len([]rune(desc)) > catalog.MaxSummaryRunes {
+			t.Fatalf("description exceeded %d runes (%d): %q", catalog.MaxSummaryRunes, len([]rune(desc)), desc)
+		}
+	}
+
+	// 2. Page 2 (offset=30): remaining 5 items, truncated & next_offset omitted.
+	p2Raw, p2Obj := callToolRawJSON(t, session, "list_skills", map[string]any{"offset": 30})
+	if len(p2Obj["skills"].([]any)) != 5 || p2Obj["offset"] != float64(30) || strings.Contains(p2Raw, `"truncated"`) || strings.Contains(p2Raw, `"next_offset"`) {
+		t.Fatalf("unexpected page 2 list_skills: %s", p2Raw)
+	}
+
+	// 3. Case-insensitive prefix filter + pagination.
+	prefRaw, prefObj := callToolRawJSON(t, session, "list_skills", map[string]any{"prefix": "API-", "limit": 4})
+	if len(prefObj["skills"].([]any)) != 4 || prefObj["total"] != float64(6) || prefObj["truncated"] != true || prefObj["next_offset"] != float64(4) {
+		t.Fatalf("unexpected prefix filter output: %s", prefRaw)
+	}
+
+	// 4. Source filters: github, repo URL substring, plugin, and local.
+	_, ghObj := callToolRawJSON(t, session, "list_skills", map[string]any{"source": "github"})
+	if ghObj["total"] != float64(1) || ghObj["skills"].([]any)[0].(map[string]any)["name"] != "api-tool-01" {
+		t.Fatalf("expected only api-tool-01 for source='github', got %+v", ghObj)
+	}
+	_, repoObj := callToolRawJSON(t, session, "list_skills", map[string]any{"source": "example-org/api-skills"})
+	if repoObj["total"] != float64(1) {
+		t.Fatalf("expected repo substring match, got %+v", repoObj)
+	}
+	_, plugObj := callToolRawJSON(t, session, "list_skills", map[string]any{"source": "plugin"})
+	if plugObj["total"] != float64(1) || plugObj["skills"].([]any)[0].(map[string]any)["name"] != "plug-helper" {
+		t.Fatalf("expected only plug-helper for source='plugin', got %+v", plugObj)
+	}
+	_, locObj := callToolRawJSON(t, session, "list_skills", map[string]any{"source": "local", "limit": 100})
+	if locObj["total"] != float64(33) {
+		t.Fatalf("expected 33 local skills (35 - 1 github - 1 plugin), got %+v", locObj)
+	}
+
+	// 5. Negative offset returns error.
+	badRes, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "list_skills",
+		Arguments: map[string]any{"offset": -1},
+	})
+	if err == nil && !badRes.IsError {
+		t.Fatalf("expected error for negative offset, got %+v", badRes)
+	}
+
+	// 6. Hard cap max 100 verified on 105-skill root.
+	bigRoot := t.TempDir()
+	for i := 1; i <= 105; i++ {
+		name := fmt.Sprintf("s-%03d", i)
+		d := filepath.Join(bigRoot, name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte(fmt.Sprintf("---\nname: %s\ndescription: Skill %d.\n---\n\nbody\n", name, i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bigEngine, err := NewEngine([]string{bigRoot}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, maxOut, err := bigEngine.listSkills(context.Background(), nil, listSkillsInput{Limit: 250})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(maxOut.Skills) != 100 || maxOut.Total != 105 || !maxOut.Truncated || maxOut.NextOffset != 100 {
+		t.Fatalf("expected limit clamped to 100 of 105, got len=%d total=%d trunc=%v next=%d", len(maxOut.Skills), maxOut.Total, maxOut.Truncated, maxOut.NextOffset)
 	}
 }

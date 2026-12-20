@@ -53,6 +53,7 @@ _SKIP_EXPORTS = {
     "re",
     "shlex",
     "shutil",
+    "stat",
     "subprocess",
     "sys",
     "tarfile",

@@ -104,6 +104,16 @@ func ResolveSkillctl(explicit []string) ([]string, error) {
 			candidates = append(candidates, found)
 		}
 	}
+	if runtime.GOOS == "windows" {
+		if localAppData := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localAppData != "" {
+			winBinDir := filepath.Join(localAppData, "skillrouter", "bin")
+			candidates = append(candidates,
+				filepath.Join(winBinDir, "skillctl.pyz"),
+				filepath.Join(winBinDir, "skillctl.cmd"),
+				filepath.Join(winBinDir, "skillctl"),
+			)
+		}
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		binDir := filepath.Join(home, ".local", "bin")
 		if runtime.GOOS == "windows" {
@@ -161,15 +171,23 @@ func wrapSkillctlCommand(path string) ([]string, error) {
 	return append(pyCmd, "-B", path), nil
 }
 
+func isWindowsAppsStub(p string) bool {
+	if runtime.GOOS != "windows" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(p), `\microsoft\windowsapps\`)
+}
+
 func findPythonCommand() ([]string, error) {
 	if runtime.GOOS == "windows" {
-		if p, err := exec.LookPath("py"); err == nil {
+		if p, err := exec.LookPath("python"); err == nil && !isWindowsAppsStub(p) {
+			return []string{p}, nil
+		}
+		if p, err := exec.LookPath("py"); err == nil && !isWindowsAppsStub(p) {
 			return []string{p, "-3"}, nil
 		}
-		for _, name := range []string{"python", "python3"} {
-			if p, err := exec.LookPath(name); err == nil {
-				return []string{p}, nil
-			}
+		if p, err := exec.LookPath("python3"); err == nil && !isWindowsAppsStub(p) {
+			return []string{p}, nil
 		}
 		return nil, errors.New("python3 is required to run skillctl")
 	}
@@ -181,8 +199,12 @@ func findPythonCommand() ([]string, error) {
 }
 
 func findPythonBinary() (string, error) {
-	for _, name := range []string{"python3", "python"} {
-		if p, err := exec.LookPath(name); err == nil {
+	names := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		names = []string{"python", "python3"}
+	}
+	for _, name := range names {
+		if p, err := exec.LookPath(name); err == nil && !isWindowsAppsStub(p) {
 			return p, nil
 		}
 	}
@@ -634,6 +656,15 @@ type updateCheckStateFile struct {
 	ByLibrary         map[string]updateCheckLibraryState `json:"by_library"`
 }
 
+func sameCanonicalPath(a, b string) bool {
+	ca := canonicalPath(a)
+	cb := canonicalPath(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
 // readUpdateCheckStatus reads $SKILLCTL_STATE_DIR/update_check_state.json and returns
 // (last_update_check_at, updates_check_due). A missing, unreadable, or >= 7 day old
 // timestamp reports updates_check_due=true.
@@ -658,14 +689,14 @@ func readUpdateCheckStatus(primaryRoot string, now time.Time) (string, bool) {
 			rawTS = strings.TrimSpace(entry.LastUpdateCheckAt)
 		} else {
 			for k, entry := range st.ByLibrary {
-				if canonicalPath(k) == targetCanon {
+				if sameCanonicalPath(k, targetCanon) {
 					rawTS = strings.TrimSpace(entry.LastUpdateCheckAt)
 					break
 				}
 			}
 		}
 	} else {
-		if strings.TrimSpace(st.LibraryRoot) == "" || canonicalPath(st.LibraryRoot) == targetCanon {
+		if strings.TrimSpace(st.LibraryRoot) == "" || sameCanonicalPath(st.LibraryRoot, targetCanon) {
 			rawTS = strings.TrimSpace(st.LastUpdateCheckAt)
 		}
 	}

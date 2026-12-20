@@ -109,63 +109,71 @@ class SkillCtlZipappPackagingTests(unittest.TestCase):
             clean_env = {
                 "PATH": os.environ.get("PATH", ""),
                 "HOME": str(base),
+                "USERPROFILE": str(base),
                 "SKILLCTL_STATE_DIR": str(state_dir),
             }
-            if os.name != "nt":
-                r_init = subprocess.run(
-                    [str(pyz1), "init", "--library", str(lib)],
-                    cwd=str(empty_cwd),
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                self.assertIn("Initialized SkillLibrary", r_init.stdout)
+            if os.name == "nt":
+                clean_env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", r"C:\Windows")
+                run_prefix = [sys.executable, "-B", str(pyz1)]
+            else:
+                run_prefix = [str(pyz1)]
 
-                # _resolve_self_entrypoint inside zipapp must resolve to the real .pyz file on disk
-                r_entry = subprocess.run(
-                    [
-                        sys.executable,
-                        "-B",
-                        "-c",
-                        "import sys; sys.path.insert(0, sys.argv[1]); "
-                        "from skillctl_pkg.updates import _resolve_self_entrypoint; "
-                        "print(_resolve_self_entrypoint())",
-                        str(pyz1),
-                    ],
-                    cwd=str(empty_cwd),
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                self.assertEqual(Path(r_entry.stdout.strip()).resolve(), pyz1.resolve())
+            r_init = subprocess.run(
+                [*run_prefix, "init", "--library", str(lib)],
+                cwd=str(empty_cwd),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("Initialized SkillLibrary", r_init.stdout)
 
-                r_sched = subprocess.run(
-                    [str(pyz1), "--root", str(lib), "schedule-updates", "--status", "--json"],
-                    cwd=str(empty_cwd),
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                sched_data = json.loads(r_sched.stdout)
-                self.assertEqual(sched_data["status"], "ok")
-                if "crontab_line" in sched_data:
-                    self.assertIn(str(pyz1), sched_data["crontab_line"])
-                    self.assertNotIn("skillctl.pyz/", sched_data["crontab_line"])
+            # _resolve_self_entrypoint inside zipapp must resolve to the real .pyz file on disk
+            r_entry = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); "
+                    "from skillctl_pkg.updates import _resolve_self_entrypoint; "
+                    "print(_resolve_self_entrypoint())",
+                    str(pyz1),
+                ],
+                cwd=str(empty_cwd),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(Path(r_entry.stdout.strip()).resolve(), pyz1.resolve())
 
-                r_doc = subprocess.run(
-                    [str(pyz1), "--root", str(lib), "doctor", "--strict"],
-                    cwd=str(empty_cwd),
-                    env=clean_env,
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
-                self.assertIn("SkillLibrary Doctor [OK]", r_doc.stdout)
+            r_sched = subprocess.run(
+                [*run_prefix, "--root", str(lib), "schedule-updates", "--status", "--json"],
+                cwd=str(empty_cwd),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            sched_data = json.loads(r_sched.stdout)
+            self.assertEqual(sched_data["status"], "ok")
+            if "crontab_line" in sched_data:
+                self.assertIn(str(pyz1), sched_data["crontab_line"])
+                self.assertNotIn("skillctl.pyz/", sched_data["crontab_line"])
+
+            r_doc = subprocess.run(
+                [*run_prefix, "--root", str(lib), "doctor", "--strict"],
+                cwd=str(empty_cwd),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("SkillLibrary Doctor [OK]", r_doc.stdout)
 
     def test_install_sh_windows_zip_and_posix_from_source_zipapp(self) -> None:
+        if os.name == "nt":
+            self.skipTest("install.sh tests run on POSIX; Windows uses install.ps1")
         installer = REPO_ROOT / "install.sh"
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()

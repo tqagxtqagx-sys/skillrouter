@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,11 +22,20 @@ func testSkillctlPath(t *testing.T) []string {
 		t.Fatal("cannot resolve caller path")
 	}
 	script := filepath.Join(filepath.Dir(thisFile), "..", "..", "tools", "skillctl.py")
-	pyBin, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 unavailable")
+	names := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		names = []string{"python", "python3"}
 	}
-	return []string{pyBin, "-B", script}
+	for _, name := range names {
+		if pyBin, err := exec.LookPath(name); err == nil {
+			if runtime.GOOS == "windows" && strings.Contains(strings.ToLower(pyBin), `\microsoft\windowsapps\`) {
+				continue
+			}
+			return []string{pyBin, "-B", script}
+		}
+	}
+	t.Skip("python3 unavailable")
+	return nil
 }
 
 func TestStartAutoIngestDisabledLeavesAgentSkillsUntouched(t *testing.T) {

@@ -651,17 +651,20 @@ SkillRouter builds zero-CGO static binaries (`CGO_ENABLED=0`) for macOS, Linux, 
 | --- | --- | --- | --- | --- |
 | **macOS** | `arm64`, `amd64` | `skillrouter_darwin_<arch>.tar.gz` | **Fully Tested + CI Verified** | Tested end-to-end on real macOS environments (`install.sh` including Rosetta 2 Apple Silicon detection, `skillrouter`, `skillctl`, `connect`, `migrate`, `check-updates`, `schedule-updates`, and live MCP clients) and verified continuously on `macos-latest` in GitHub Actions CI. |
 | **Linux** | `amd64`, `arm64` | `skillrouter_linux_<arch>.tar.gz` | **CI Verified (Prebuilt)** | Full Go (`go test -race ./...`, `go vet ./...`) and Python 3.12 (`unittest`) suites pass on `ubuntu-latest` in GitHub Actions CI, and the `linux/amd64` binary is smoke-checked during releases. Real-world feedback across Linux distros is welcome. |
-| **Windows** | `amd64` | `skillrouter_windows_amd64.zip` | **Cross-Compiled (Prebuilt)** | Cross-compiled in CI with `skillrouter.exe` + `skillctl.pyz` + `skillctl.cmd` launcher (no `.pyz` file-association dependence) + SHA-256 checksums. Not yet exhaustively field-tested across all Windows MCP clients—bug reports and testing feedback from Windows users are very welcome. |
+| **Windows** | `amd64` | `skillrouter_windows_amd64.zip` + `install.ps1` | **CI Verified (`windows-latest`)** | Verified in clean `windows-latest` GitHub Actions CI (`go test -race ./...`, `unittest`, `install.ps1` SHA-256 install to `%LOCALAPPDATA%\skillrouter\bin`, `skillctl.pyz` + `skillctl.cmd`, and `skillctl doctor --strict` platform-aware without failing on unsupported `schedule-updates`). Clean Windows CI does not replace real-machine testing across all Windows setups and MCP clients—feedback from Windows users is very welcome. |
 
-### Windows Manual Install (PowerShell)
+### Windows Install (`install.ps1` — PowerShell)
 
-Windows users without POSIX `sh` can download and verify the latest release directly:
+`install.ps1` installs a pinned release version (refusing floating `latest`), enforces fail-closed SHA-256 verification against `checksums.txt`, extracts `skillrouter.exe`, `skillctl.pyz`, and `skillctl.cmd` into `%LOCALAPPDATA%\skillrouter\bin`, and leaves `PATH` unchanged by default (printing copy-paste instructions only; pass `-AddToPath` explicitly to modify User `PATH`):
 
 ```powershell
-# Download skillrouter_windows_amd64.zip and checksums.txt from:
-# https://github.com/tqagxtqagx-sys/skillrouter/releases/latest
-Get-FileHash .\skillrouter_windows_amd64.zip -Algorithm SHA256
-# Compare the hash with the matching line in checksums.txt, then extract skillrouter.exe, skillctl.pyz, and skillctl.cmd
+# Download install.ps1 and checksums.txt from the pinned release tag, verify install.ps1's SHA-256, then run:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.7.2
+# Optional: append %LOCALAPPDATA%\skillrouter\bin to User PATH only with explicit consent:
+# powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.7.2 -AddToPath
+
+& "$env:LOCALAPPDATA\skillrouter\bin\skillctl.cmd" init --library "$HOME\SkillLibrary"
+& "$env:LOCALAPPDATA\skillrouter\bin\skillctl.cmd" doctor --strict
 ```
 
 ### Building from Source (Any Platform with Go 1.25+)

@@ -331,7 +331,7 @@ def cmd_check_updates(args: argparse.Namespace) -> int:
             continue
 
         repos_changed += 1
-        with tempfile.TemporaryDirectory(prefix="skillctl-chk-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="skillctl-chk-", ignore_cleanup_errors=(os.name == "nt")) as tmp:
             repo_dir = Path(tmp) / "repo"
             ok_clone, clone_err = _clone_history_safely(repo_url, eff_branch, repo_dir)
             if not ok_clone:

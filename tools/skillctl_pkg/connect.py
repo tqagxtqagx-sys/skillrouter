@@ -105,9 +105,18 @@ def resolve_skillrouter_binary(explicit_binary: str | None = None, home: Path | 
     default_local = base / ".local" / "bin" / bin_name
     if default_local.is_file():
         return default_local.resolve()
+    win_local: Path | None = None
+    if os.name == "nt" and home is None:
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            win_local = Path(local_app_data) / "skillrouter" / "bin" / bin_name
+            if win_local.is_file():
+                return win_local.resolve()
     which_found = shutil.which("skillrouter")
     if which_found:
         return Path(which_found).expanduser().resolve()
+    if win_local is not None:
+        return win_local.resolve()
     return default_local.resolve()
 
 

@@ -28,6 +28,7 @@ from .constants import (
 from .state import (
     atomic_write_text,
     create_backup_snapshot,
+    safe_rmtree,
 )
 from .scanner import (
     _rewrite_frontmatter_name,
@@ -555,6 +556,8 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 1
     finally:
         if tmp_ctx is not None:
+            if os.name == "nt":
+                safe_rmtree(Path(tmp_ctx.name))
             tmp_ctx.cleanup()
 
 
@@ -640,7 +643,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
         return 0
 
     backup_path = create_backup_snapshot(root, f"remove-{target.name}", rel_paths=[target.rel_dir])
-    shutil.rmtree(target.skill_dir)
+    safe_rmtree(target.skill_dir)
     sync_metadata_files(root, take_backup=False)
     stale_refs = find_stale_routing_references(root)
     stale_ref = target.name in stale_refs
@@ -727,7 +730,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             if br_err:
                 print(f"error: {br_err}", file=sys.stderr)
                 return 1
-            with tempfile.TemporaryDirectory(prefix="skillctl-upd-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="skillctl-upd-", ignore_cleanup_errors=(os.name == "nt")) as tmp:
                 repo_dir = Path(tmp) / "repo"
                 clone_args = ["clone", "--depth", "1", "--no-recurse-submodules"]
                 if valid_branch:

@@ -144,7 +144,7 @@ class SkillCtlUnitTests(unittest.TestCase):
     def test_update_from_git_upstream(self) -> None:
         from unittest import mock
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == "nt")) as tmp:
             base = Path(tmp)
             upstream = base / "upstream-repo"
             upstream.mkdir()
@@ -233,7 +233,7 @@ class SkillCtlUnitTests(unittest.TestCase):
             # 1. Healthy skill + broken resource symlink + broken dir symlink
             write_skill(lib / "good-skill", "good-skill", "Valid skill")
             (lib / "good-skill" / "dangling-ref.md").symlink_to(lib / "does-not-exist.md")
-            (lib / "dangling-dir").symlink_to(lib / "missing-folder")
+            (lib / "dangling-dir").symlink_to(lib / "missing-folder", target_is_directory=True)
 
             # 2. Broken SKILL.md symlink (must NOT crash list or doctor)
             (lib / "broken-skill").mkdir()
@@ -722,6 +722,8 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ["SKILL_LIBRARY_ROOT"] = old_env_root
 
     def test_install_sh_prebuilt_sha256_verification_and_tamper_rejection(self) -> None:
+        if os.name == "nt":
+            self.skipTest("install.sh tests run on POSIX; Windows uses install.ps1")
         repo_root = Path(__file__).resolve().parents[2]
         installer = repo_root / "install.sh"
         if not installer.is_file():
@@ -852,7 +854,8 @@ class SkillCtlUnitTests(unittest.TestCase):
             state_dir = base / "state"
             lib = base / "MySkillLibrary"
             lib.mkdir()
-            fake_bin = fake_home / ".local" / "bin" / "skillrouter"
+            bin_name = "skillrouter.exe" if os.name == "nt" else "skillrouter"
+            fake_bin = fake_home / ".local" / "bin" / bin_name
             fake_bin.parent.mkdir(parents=True)
             fake_bin.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
@@ -893,8 +896,10 @@ class SkillCtlUnitTests(unittest.TestCase):
             ag_cfg.write_text(ag_orig, encoding="utf-8")
 
             old_home = os.environ.get("HOME")
+            old_userprofile = os.environ.get("USERPROFILE")
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
             os.environ["HOME"] = str(fake_home)
+            os.environ["USERPROFILE"] = str(fake_home)
             os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
             try:
                 # 1. Dry-run detects only Claude, Codex, Antigravity (NOT Cursor, NOT Gemini CLI!)
@@ -989,6 +994,10 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ.pop("HOME", None)
                 else:
                     os.environ["HOME"] = old_home
+                if old_userprofile is None:
+                    os.environ.pop("USERPROFILE", None)
+                else:
+                    os.environ["USERPROFILE"] = old_userprofile
                 if old_state is None:
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
                 else:
@@ -1013,8 +1022,10 @@ class SkillCtlUnitTests(unittest.TestCase):
             bin2.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
 
             old_home = os.environ.get("HOME")
+            old_userprofile = os.environ.get("USERPROFILE")
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
             os.environ["HOME"] = str(fake_home)
+            os.environ["USERPROFILE"] = str(fake_home)
             os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
             try:
                 # 0. Claude Code: explicit create when missing, then update while preserving top-level keys
@@ -1259,6 +1270,10 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ.pop("HOME", None)
                 else:
                     os.environ["HOME"] = old_home
+                if old_userprofile is None:
+                    os.environ.pop("USERPROFILE", None)
+                else:
+                    os.environ["USERPROFILE"] = old_userprofile
                 if old_state is None:
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
                 else:
@@ -1274,8 +1289,10 @@ class SkillCtlUnitTests(unittest.TestCase):
             lib.mkdir()
 
             old_home = os.environ.get("HOME")
+            old_userprofile = os.environ.get("USERPROFILE")
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
             os.environ["HOME"] = str(fake_home)
+            os.environ["USERPROFILE"] = str(fake_home)
             os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
             try:
                 # Auto mode on clean home prints helpful human output and returns 0
@@ -1311,6 +1328,10 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ.pop("HOME", None)
                 else:
                     os.environ["HOME"] = old_home
+                if old_userprofile is None:
+                    os.environ.pop("USERPROFILE", None)
+                else:
+                    os.environ["USERPROFILE"] = old_userprofile
                 if old_state is None:
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
                 else:
@@ -1326,7 +1347,8 @@ class SkillCtlUnitTests(unittest.TestCase):
             state_dir = base / "state"
             lib = base / "CentralLib"
             lib.mkdir()
-            fake_bin = fake_home / ".local" / "bin" / "skillrouter"
+            bin_name = "skillrouter.exe" if os.name == "nt" else "skillrouter"
+            fake_bin = fake_home / ".local" / "bin" / bin_name
             fake_bin.parent.mkdir(parents=True)
             fake_bin.write_text("#!/usr/bin/env sh\necho 0.5.0\n", encoding="utf-8")
             fake_bin.chmod(0o755)
@@ -1345,8 +1367,10 @@ class SkillCtlUnitTests(unittest.TestCase):
             )
 
             old_home = os.environ.get("HOME")
+            old_userprofile = os.environ.get("USERPROFILE")
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
             os.environ["HOME"] = str(fake_home)
+            os.environ["USERPROFILE"] = str(fake_home)
             os.environ["SKILLCTL_STATE_DIR"] = str(state_dir)
             try:
                 # 1. Dry-run clearly displays auto_ingest status (disabled vs enabled)
@@ -1425,6 +1449,10 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ.pop("HOME", None)
                 else:
                     os.environ["HOME"] = old_home
+                if old_userprofile is None:
+                    os.environ.pop("USERPROFILE", None)
+                else:
+                    os.environ["USERPROFILE"] = old_userprofile
                 if old_state is None:
                     os.environ.pop("SKILLCTL_STATE_DIR", None)
                 else:
@@ -1486,7 +1514,7 @@ class SkillCtlUnitTests(unittest.TestCase):
     def test_add_github_subpath_via_symlinked_tempdir(self) -> None:
         from unittest import mock
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == "nt")) as tmp:
             base = Path(tmp)
             state_dir = base / "state"
             lib = base / "Lib"
@@ -1511,7 +1539,7 @@ class SkillCtlUnitTests(unittest.TestCase):
             real_tmp = base / "real_tmp"
             real_tmp.mkdir()
             sym_tmp = base / "sym_tmp"
-            sym_tmp.symlink_to(real_tmp)
+            sym_tmp.symlink_to(real_tmp, target_is_directory=True)
 
             class _SymlinkedTempDir:
                 def __init__(self, prefix: str = "") -> None:
@@ -1572,7 +1600,7 @@ class SkillCtlUnitTests(unittest.TestCase):
                 text=True,
             ).stdout.strip()
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == "nt")) as tmp:
             base = Path(tmp)
             state_dir = base / "state"
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
@@ -1774,7 +1802,7 @@ class SkillCtlUnitTests(unittest.TestCase):
                     os.environ["SKILLCTL_ALLOW_LOCAL_GIT_REPOS"] = old_local_git
 
     def test_check_updates_missing_old_commit_local_conflict_and_bounded_diff(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == "nt")) as tmp:
             base = Path(tmp)
             state_dir = base / "state"
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
@@ -1910,7 +1938,7 @@ class SkillCtlUnitTests(unittest.TestCase):
     def test_check_updates_safe_git_flags_symref_and_empty_lock(self) -> None:
         from unittest import mock
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == "nt")) as tmp:
             base = Path(tmp)
             state_dir = base / "state"
             old_state = os.environ.get("SKILLCTL_STATE_DIR")
@@ -2013,7 +2041,7 @@ class SkillCtlUnitTests(unittest.TestCase):
     def test_rejects_malicious_repo_url_in_check_updates_and_update(self) -> None:
         from unittest import mock
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=(os.name == "nt")) as tmp:
             base = Path(tmp)
             state_dir = base / "state"
             lib = base / "SkillLibrary"
@@ -2729,6 +2757,8 @@ class SkillCtlUnitTests(unittest.TestCase):
 
     def test_empty_folder_install_and_setup_without_repo_or_go(self) -> None:
         """End-to-end test running verified install.sh + skillctl pull + doctor --strict from an empty cwd."""
+        if os.name == "nt":
+            self.skipTest("install.sh tests run on POSIX; Windows uses install.ps1")
         import hashlib
         import http.server
         import socketserver

@@ -8,6 +8,8 @@ import json
 import os
 import re
 import shutil
+import stat
+import sys
 import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -21,6 +23,24 @@ from .constants import (
     utc_now_iso,
     utc_timestamp_compact,
 )
+
+def _handle_remove_readonly(func: Any, path: str, _exc: Any) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
+
+
+def safe_rmtree(path: Path) -> None:
+    """Remove a directory tree safely, clearing read-only attributes (e.g. .git packfiles on Windows)."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_handle_remove_readonly)
+    else:
+        shutil.rmtree(path, onerror=_handle_remove_readonly)
+
 
 def atomic_write_text(target: Path, content: str) -> None:
     """Atomically write UTF-8 text via same-directory temp file + fsync + os.replace."""

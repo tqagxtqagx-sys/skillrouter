@@ -458,9 +458,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     personal_count = sum(1 for r in records if r.scope == "personal")
     plugin_count = sum(1 for r in records if r.scope == "plugin")
     status = "ok" if not errors else "error"
+    plat = sys.platform
+    schedule_updates_supported = plat == "darwin" or plat.startswith("linux")
 
     report = {
         "status": status,
+        "platform": plat,
+        "schedule_updates_supported": schedule_updates_supported,
         "root": str(root),
         "total_skills": len(records),
         "personal_skills": personal_count,
@@ -488,6 +492,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  INVENTORY sync:  {'yes' if inv_in_sync else 'NO'}")
         print(f"  Lockfile sync:   {'yes' if lock_in_sync else 'NO'}")
         print(f"  ROUTING sync:    {'yes' if rout_in_sync else 'NO'}")
+        if not schedule_updates_supported:
+            print(f"  Platform note:   {plat} (automated schedule-updates not applicable; run 'skillctl check-updates' manually)")
         if approved_large_ok:
             print(f"  Pinned >25MB OK: {len(approved_large_ok)}")
         if warnings:

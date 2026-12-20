@@ -122,11 +122,13 @@ jobs:
           rm -rf "${PYZ_DIR}"
 
           cp install.sh dist/install.sh
+          cp install.ps1 dist/install.ps1
           chmod 0755 dist/install.sh
 
           (
             cd dist
             sha256sum install.sh skillrouter_* > checksums.txt
+            sha256sum install.ps1 >> checksums.txt
             sha256sum -c checksums.txt
           )
           ls -lh dist/

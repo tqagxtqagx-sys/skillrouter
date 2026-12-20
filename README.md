@@ -51,6 +51,19 @@ skillctl doctor --strict                          # Verify library integrity & m
 
 *(Prefer building from source with Go 1.25+? Run `./install.sh --from-source`.)*
 
+### Option C — Windows PowerShell (`install.ps1`)
+
+Requires only **Python 3.10+** for `skillctl` (`install.ps1` downloads a pinned release tag, verifies SHA-256 against `checksums.txt`, extracts `skillrouter.exe` + `skillctl.pyz` + `skillctl.cmd` into `%LOCALAPPDATA%\skillrouter\bin`, and prints PATH instructions without modifying PATH unless `-AddToPath` is passed explicitly):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.7.2
+# Optional: pass -AddToPath to append %LOCALAPPDATA%\skillrouter\bin to your User PATH only
+& "$env:LOCALAPPDATA\skillrouter\bin\skillctl.cmd" init --library "$HOME\SkillLibrary"
+& "$env:LOCALAPPDATA\skillrouter\bin\skillctl.cmd" doctor --strict
+```
+
+> **Windows testing note:** Windows builds, `install.ps1`, `skillctl.pyz`/`skillctl.cmd`, and `skillctl doctor --strict` are verified in clean `windows-latest` GitHub Actions CI, which does not replace real-machine testing across diverse Windows environments and MCP clients. Real-world Windows feedback is welcome.
+
 ---
 
 ## How Progressive Disclosure Saves Tokens

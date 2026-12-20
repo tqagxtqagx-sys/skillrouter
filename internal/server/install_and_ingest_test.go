@@ -388,6 +388,9 @@ func TestInstallSkillRejectsUnsafeInputs(t *testing.T) {
 	escapingSkill := filepath.Join(tmp, "escaping-skill")
 	writeTestSkill(t, escapingSkill, "escaping-skill", "Bad skill with symlink", "# Bad")
 	if err := os.Symlink(outsideFile, filepath.Join(escapingSkill, "leak.txt")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows without elevation/Developer Mode: %v", err)
+		}
 		t.Fatal(err)
 	}
 
@@ -397,6 +400,9 @@ func TestInstallSkillRejectsUnsafeInputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outsideFile, filepath.Join(symlinkSkill, "SKILL.md")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows without elevation/Developer Mode: %v", err)
+		}
 		t.Fatal(err)
 	}
 
@@ -479,10 +485,16 @@ func TestAutoIngestSafeMigrationProtectionsConflictSymlinksAndConcurrency(t *tes
 	writeTestSkill(t, outsideSkill, "outside-target", "External target", "# External")
 	symOutside := filepath.Join(agSkills, "sym-outside")
 	if err := os.Symlink(outsideSkill, symOutside); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows without elevation/Developer Mode: %v", err)
+		}
 		t.Fatal(err)
 	}
 	symToLib := filepath.Join(agSkills, "sym-to-lib")
 	if err := os.Symlink(filepath.Join(lib, "shared-skill"), symToLib); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlinks unavailable on Windows without elevation/Developer Mode: %v", err)
+		}
 		t.Fatal(err)
 	}
 
@@ -1137,6 +1149,7 @@ func TestInstallSkillPullFromAgentsPreservesOriginals(t *testing.T) {
 	tmp := t.TempDir()
 	fakeHome := filepath.Join(tmp, "home")
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
 
 	claudeDir := filepath.Join(fakeHome, ".claude", "skills")

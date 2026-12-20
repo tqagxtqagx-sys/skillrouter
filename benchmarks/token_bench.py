@@ -753,8 +753,10 @@ def format_comparison_markdown(before: dict[str, Any], after: dict[str, Any]) ->
         ("`check_updates` (20 tracked: 1 update, 19 up-to-date)", "check_updates"),
         ("`install_skill` flow (preview + apply)", "install_flow"),
     ]
+    before_label = before.get("label") or "v0.7.1"
+    after_label = after.get("label") or "current"
     lines = [
-        "| Scenario | Before (`v0.7.1`) | After (`Batch 1`) | Delta | Savings |",
+        f"| Scenario | Before (`{before_label}`) | After (`{after_label}`) | Delta | Savings |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
     for title, key in rows:

@@ -177,25 +177,29 @@ Read a bounded slice of a text resource file or paginate a resource directory in
 
 ### 4. `install_skill`
 
-Install a validated skill straight from GitHub or a local folder into your primary central SkillLibrary (`roots[0]`), update `skills.lock.json` / `INVENTORY.md` / `ROUTING.md`, and reload the in-memory index immediately—without executing any scripts inside the skill.
+Pull or install a validated skill from GitHub, a local folder/`SKILL.md`, or native agent folders (`"agents"`) into your primary central SkillLibrary (`roots[0]`), initialize/sync `skills.lock.json` / `INVENTORY.md` / `ROUTING.md` (including on a brand-new empty folder), and reload the in-memory index immediately—without executing any scripts or modifying originals.
 
 - **Arguments:**
   - `source` (`string`, required): Accepted formats:
     - HTTPS GitHub repo, tree, or blob URL: `https://github.com/owner/repo`, `https://github.com/owner/repo/tree/<branch>/<subpath>`, `https://github.com/owner/repo/blob/<branch>/<subpath>/SKILL.md`, or `https://github.com/owner/repo/blob/<branch>/<subpath>` (blob URLs are safely normalized to their skill directory subpath)
     - GitHub shorthand: `owner/repo`, `owner/repo@skill`, or `owner/repo/subpath`
-    - Existing non-symlink local directory containing `SKILL.md`
-  - `name` (`string`, optional): Custom destination/frontmatter name (alphanumeric start; only letters, digits, `.`, `_`, `-`).
-  - `dry_run` (`boolean`, optional, default `true`): Preview and validate installation with 0 files modified. To guard against prompt injection, pass `dry_run: false` explicitly only after user confirmation to write files and reload the index.
+    - Existing non-symlink local skill directory or local `SKILL.md` file path
+    - `"agents"`: collect skills non-destructively from standard native agent folders (never modifies or deletes originals; skips `.system`, symlinks, and `find-skills`)
+  - `name` (`string`, optional): Custom destination/frontmatter name for a single GitHub/local skill (alphanumeric start; only letters, digits, `.`, `_`, `-`).
+  - `dry_run` (`boolean`, optional, default `true`): Preview and validate with 0 files modified, showing skill name(s), file list (`files`), and executable-script warnings (`executable_scripts`, `warning`). Pass `dry_run: false` explicitly only after user confirmation to copy files and reload the index.
   - `on_conflict` (`string`, optional, default `"skip"`): `"skip"` (preserve existing skill without overwriting) or `"rename"` (install alongside under a disambiguated name).
-- **Response fields:** `status`, `dry_run`, `on_conflict`, `library_root`, `installed`, `skipped`, `reloaded`, `total_skills`, `message`.
+- **Response fields:** `status`, `dry_run`, `on_conflict` (when non-default or conflicts skipped), `library_root`, `installed` (`[{ name, original_name, folder, target_path, renamed, files, file_count, files_truncated, executable_scripts, warning }]`), `skipped`, `reloaded`, `total_skills`, `message`.
 - **Limits & safety:** 2-minute execution timeout; `dry_run` defaults to `true` (safe preview first); rejects non-HTTPS URLs, SSH (`git@`), `ext::`, path traversal (`..`), symlinked `SKILL.md`, and symlinks escaping the skill directory.
 
 ```json
-// Preview first (default: dry_run=true, 0 files modified)
-{ "source": "https://github.com/example-org/agent-skills/tree/main/examples/api-design" }
+// Preview first (default: dry_run=true, 0 files modified; returns files & script warnings)
+{ "source": "https://github.com/example-org/agent-skills/blob/main/examples/api-design/SKILL.md" }
 
 // Apply after explicit user confirmation with conflict protection
-{ "source": "https://github.com/example-org/agent-skills/tree/main/examples/api-design", "dry_run": false, "on_conflict": "skip" }
+{ "source": "https://github.com/example-org/agent-skills/blob/main/examples/api-design/SKILL.md", "dry_run": false, "on_conflict": "skip" }
+
+// Or collect from native agent folders without modifying originals
+{ "source": "agents" }
 ```
 
 ### 5. `check_updates`
@@ -277,7 +281,23 @@ skillctl --root "$HOME/SkillLibrary" migrate --apply --on-conflict keep-both
 skillctl --root "$HOME/SkillLibrary" migrate --apply --on-conflict ask
 ```
 
-Key flags: `--library`, `--dry-run` / `--apply`, `--source <dir>`, `--on-conflict skip|keep-both|ask`, `--prune-migrated`, `--archive-dir <dir>`, `--include-bootstrap`, `--allow-large-files`, `--json`.
+Key flags: `--library`, `--dry-run` / `--apply`, `--source <dir>`, `--on-conflict skip|keep-both|ask`, `--prune-migrated` / `--keep-originals`, `--archive-dir <dir>`, `--include-bootstrap`, `--allow-large-files`, `--json`.
+
+#### `skillctl pull [source]`
+
+Unified copy-only pulling from native agent folders (`agents` or omitted), GitHub repo/`/tree/...`/`/blob/.../SKILL.md` URLs, or local folders/`SKILL.md` into one central library folder (smart default: `$SKILL_LIBRARY_ROOT` or `~/SkillLibrary`; optional `--library` and `--name`). Defaults to `--dry-run` preview showing skill names, file lists, and executable-script warnings; never modifies or deletes originals.
+
+```bash
+# Preview pulling from native agent folders (0 files modified; originals untouched)
+skillctl pull --library "$HOME/SkillLibrary" --dry-run
+skillctl pull --library "$HOME/SkillLibrary" --apply --on-conflict skip
+
+# Pull from a GitHub tree/blob SKILL.md URL or local folder with optional custom name
+skillctl pull https://github.com/example-org/agent-skills/blob/main/examples/api-design/SKILL.md --dry-run
+skillctl pull ./local-skill --name my-custom-skill --apply
+```
+
+Key flags: `--library` / `--root`, `--dry-run` / `--apply`, `--name <custom>`, `--skill <name>`, `--all`, `--source <dir>`, `--on-conflict skip|rename`, `--include-bootstrap`, `--allow-large-files`, `--json`.
 
 #### `skillctl connect`
 

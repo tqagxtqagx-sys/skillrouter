@@ -3,7 +3,7 @@
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-tqagxtqagx-sys-skillrouter-bc52c479/badge.svg)](https://www.tensorblock.co/mcp/servers/github-tqagxtqagx-sys-skillrouter-bc52c479)
 
 [![CI](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml/badge.svg)](https://github.com/tqagxtqagx-sys/skillrouter/actions/workflows/ci.yml)
-[![Release: v0.7.1](https://img.shields.io/badge/Release-v0.7.1-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.7.1)
+[![Release: v0.7.2](https://img.shields.io/badge/Release-v0.7.2-2ea44f.svg)](https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.7.2)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%26%20Linux%20CI%20%C2%B7%20Windows%20prebuilt-informational.svg)](docs/GUIDE.md#platform-support)
 [![SkillRouter MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter/badges/score.svg)](https://glama.ai/mcp/servers/tqagxtqagx-sys/skillrouter)
@@ -28,12 +28,12 @@ SkillRouter pairs a **prebuilt sub-millisecond Go MCP server (`skillrouter`)** w
 npx skills add tqagxtqagx-sys/skillrouter --skill install-skillrouter
 ```
 
-Then ask your agent to set up SkillRouter (it works from any directory without cloning this repository—downloading `install.sh` and `checksums.txt` only from the pinned `v0.7.1` GitHub Release assets, verifying SHA-256, asking for explicit consent before running, previewing `migrate` and `connect` with `--dry-run`, and verifying with `skillctl doctor --strict`).
+Then ask your agent to set up SkillRouter (it works from any directory without cloning this repository—downloading `install.sh` and `checksums.txt` from the pinned `v0.7.2` GitHub Release assets, verifying SHA-256, asking for explicit consent before running, previewing `pull` and `connect` with `--dry-run`, and verifying with `skillctl doctor --strict`).
 
 Or paste this prompt directly (follows [`skills/install-skillrouter/SKILL.md`](skills/install-skillrouter/SKILL.md)):
 
 ```text
-Follow skills/install-skillrouter/SKILL.md from https://github.com/tqagxtqagx-sys/skillrouter to set up SkillRouter for me: first check if I already have a central skill library before creating ~/SkillLibrary, verify install.sh against v0.7.1 Release checksums.txt and ask my consent before running it (no Go required), preview `skillctl migrate --dry-run` before `--apply`, preview `skillctl connect --client auto --dry-run` before `--apply`, and verify with `skillctl doctor --strict`.
+Follow skills/install-skillrouter/SKILL.md from https://github.com/tqagxtqagx-sys/skillrouter to set up SkillRouter for me: first check if I already have a central skill library before creating ~/SkillLibrary, verify install.sh against v0.7.2 Release checksums.txt and ask my consent before running it (no Go required), preview `skillctl pull --dry-run` before `--apply`, preview `skillctl connect --client auto --dry-run` before `--apply`, and verify with `skillctl doctor --strict`.
 ```
 
 ### Option B — Terminal Commands
@@ -44,7 +44,7 @@ Requires only **Python 3.10+** for `skillctl` (static Go binary downloaded & SHA
 git clone https://github.com/tqagxtqagx-sys/skillrouter.git && cd skillrouter
 ./install.sh                                      # Installs verified skillrouter + skillctl into ~/.local/bin
 skillctl init --library "$HOME/SkillLibrary"
-skillctl migrate --dry-run                        # Preview safe migration, then re-run with --apply
+skillctl pull --dry-run                           # Preview non-destructive skill pull, then re-run with --apply
 skillctl connect --client auto --dry-run          # Preview detected agents, then re-run with --apply
 skillctl doctor --strict                          # Verify library integrity & metadata sync
 ```
@@ -81,17 +81,17 @@ Without SkillRouter (Native Discovery)        With SkillRouter (Progressive Disc
 
 SkillRouter **never summarizes or lossily compresses `SKILL.md` instructions**. Token savings come purely from protocol hygiene and progressive disclosure: smaller default search fan-out (`5 → 3`, max stays `10`), conditional caching on `read_skill` (`content_hash` + `if_none_match`), hiding `up_to_date` entries by default in `check_updates` (`include_up_to_date` opt-in while preserving `up_to_date_count` and surfacing any local conflicts), shorter MCP instructions/tool schemas, and omitting zero-value or duplicated response fields.
 
-Reproducible offline benchmark via [`benchmarks/token_bench.py`](benchmarks/token_bench.py) (20-skill self-contained fixture with local Git repos, real stdio MCP JSON-RPC, deterministic `ceil(chars / 4)` token estimate; raw JSON saved in [`benchmarks/token_baseline_v071.json`](benchmarks/token_baseline_v071.json) and [`benchmarks/token_after_v072_batch1.json`](benchmarks/token_after_v072_batch1.json)):
+Reproducible offline benchmark via [`benchmarks/token_bench.py`](benchmarks/token_bench.py) (20-skill self-contained fixture with local Git repos, real stdio MCP JSON-RPC, deterministic `ceil(chars / 4)` token estimate; raw JSON saved in [`benchmarks/token_baseline_v071.json`](benchmarks/token_baseline_v071.json) and [`benchmarks/token_after_v072.json`](benchmarks/token_after_v072.json)):
 
-| Scenario | Before (`v0.7.1`) | After (`Batch 1`) | Delta | Savings |
+| Scenario | Before (`v0.7.1`) | After (`v0.7.2`) | Delta | Savings |
 | --- | ---: | ---: | ---: | ---: |
-| MCP bootstrap (`instructions` + tool schemas) | 1,308 tok | 926 tok | -382 tok | **29.2%** |
+| MCP bootstrap (`instructions` + tool schemas) | 1,308 tok | 947 tok | -361 tok | **27.6%** |
 | `search_skills` (3 multi-match queries, default limit `5 → 3`) | 688 tok | 419 tok | -269 tok | **39.1%** |
 | `read_skill` first load (2 skills, lossless full body) | 390 tok | 401 tok | +11 tok | -2.8%* |
 | `read_skill` repeat load (2 unchanged skills, `if_none_match`) | 390 tok | 40 tok | -350 tok | **89.7%** |
 | `check_updates` (20 tracked: 1 update, 19 up-to-date hidden) | 2,165 tok | 358 tok | -1,807 tok | **83.5%** |
-| `install_skill` flow (preview + apply, deduplicated response) | 280 tok | 133 tok | -147 tok | **52.5%** |
-| **Total default workflow** | **5,221 tok** | **2,277 tok** | **-2,944 tok** | **56.4%** |
+| `install_skill` flow (preview w/ files + apply, deduplicated) | 280 tok | 138 tok | -142 tok | **50.7%** |
+| **Total default workflow** | **5,221 tok** | **2,303 tok** | **-2,918 tok** | **55.9%** |
 | *Optional huge skill (`toc_only` + `section`, opt-in only)* | *3,482 tok* | *843 tok* | *-2,639 tok* | ***75.8%*** |
 
 *\*First `read_skill` load returns the exact byte-for-byte `SKILL.md` body plus a 16-char `content_hash` (+11 tok across 2 skills), unlocking 89.7% savings on repeat reads (combined first + repeat: 780 → 441 tok, **43.5% savings**). Reproduce locally:*
@@ -119,8 +119,9 @@ python3 benchmarks/token_bench.py --compare benchmarks/token_baseline_v071.json
 
 - **Zero-Go verified install:** Static `CGO_ENABLED=0` binaries with mandatory SHA-256 checksum verification via [`install.sh`](install.sh), pairing each release binary with the matching `skillctl.py` bundled inside the same release archive.
 - **Sub-millisecond local retrieval:** BM25F scoring with Unicode/Arabic normalization, calibrated abstention on vague queries, multi-skill diversity reranking, and optional OpenAI-compatible [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search) (refusing to send `SKILLROUTER_EMBEDDING_API_KEY` over unencrypted remote `http://`).
-- **Safe smart migration (`skillctl migrate`):** Always protects `.system` / built-in dirs, preserves legitimate `https://github.com/...` `.git` provenance in `skills.lock.json`, archives identical duplicates to verified `.tar.gz` before removing legacy copies, and never auto-deletes conflicts (`skip`, `keep-both`, or `ask`).
-- **Direct MCP installs & opt-in auto-ingest:** Install validated skills from GitHub (repo, `/tree/...`, or `/blob/.../SKILL.md` URLs) or local folders via `install_skill` (`dry_run` defaults to `true` for safe preview; pass `dry_run: false` after explicit user confirmation) with instant reload, or enable the opt-in [`--auto-ingest` watcher](docs/GUIDE.md#optional-auto-ingest-watcher) across all 10 standard native agent folders with `.tar.gz` backups and strict symlink/bootstrap protection.
+- **Unified non-destructive skill pulling (`skillctl pull` & `install_skill`):** Pull skills from native agent folders (`agents`), GitHub repo/`/tree/...`/`/blob/.../SKILL.md` URLs, or local folders/`SKILL.md` into one central library folder (smart default `~/SkillLibrary` or custom path/name). Previews skill names, file lists, and executable-script warnings with dry-run by default and never modifies originals.
+- **Safe smart migration (`skillctl migrate`):** Always protects `.system` / built-in dirs, preserves legitimate `https://github.com/...` `.git` provenance in `skills.lock.json`, supports `--keep-originals` copy-only mode or verified `.tar.gz` archival before pruning duplicates, and never auto-deletes conflicts (`skip`, `keep-both`, or `ask`).
+- **Direct MCP installs & opt-in auto-ingest:** Install or pull validated skills from GitHub, local folders, or `"agents"` via `install_skill` (`dry_run` defaults to `true` for safe preview with files & executable-script warnings; pass `dry_run: false` after explicit user confirmation) with instant reload, or enable the opt-in [`--auto-ingest` watcher](docs/GUIDE.md#optional-auto-ingest-watcher) across all 10 standard native agent folders with `.tar.gz` backups and strict symlink/bootstrap protection.
 - **Real weekly read-only update checks (`check_updates` MCP tool + `skillctl check-updates` + `schedule-updates`):** Fast `git ls-remote` pre-check, subpath-scoped commit/file/`SKILL.md` diffs, local conflict detection, automatic 7-day due tracking in `health()` (`last_update_check_at` / `updates_check_due`), optional read-only weekly scheduling (`skillctl schedule-updates`), and human-approved atomic updates via `skillctl update`.
 - **Strict auditing & off-tree backups:** `skillctl doctor --strict` catches frontmatter errors, shadowed names, broken relative links, dangling symlinks, clutter, >25 MB assets, and metadata drift; pre-mutation snapshots are saved automatically under `~/.local/state/skillctl/`.
 

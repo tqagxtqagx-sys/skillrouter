@@ -2754,19 +2754,32 @@ class SkillCtlUnitTests(unittest.TestCase):
             rel_dir = serve_root / "releases" / "download" / release_tag
             rel_dir.mkdir(parents=True)
 
-            # Package a release archive with a stub skillrouter binary + real tools/skillctl.py
+            # Package a release archive with a stub skillrouter binary + built skillctl.pyz zipapp
             stage = base / "stage"
             stage.mkdir()
             stub_bin = stage / "skillrouter"
             stub_bin.write_text("#!/usr/bin/env sh\nif [ \"$1\" = \"--version\" ]; then echo 0.7.2; fi\n", encoding="utf-8")
             stub_bin.chmod(0o755)
-            shutil.copy2(repo_root / "tools" / "skillctl.py", stage / "skillctl.py")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(repo_root / "tools" / "build_skillctl_zipapp.py"),
+                    "--pkg-dir",
+                    str(repo_root / "tools" / "skillctl_pkg"),
+                    "--output",
+                    str(stage / "skillctl.pyz"),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
             shutil.copy2(repo_root / "LICENSE", stage / "LICENSE")
             shutil.copy2(repo_root / "README.md", stage / "README.md")
 
             archive_path = rel_dir / asset_name
             with tarfile.open(archive_path, "w:gz") as tf:
-                for fname in ("skillrouter", "skillctl.py", "LICENSE", "README.md"):
+                for fname in ("skillrouter", "skillctl.pyz", "LICENSE", "README.md"):
                     tf.add(stage / fname, arcname=fname)
 
             shutil.copy2(repo_root / "install.sh", rel_dir / "install.sh")

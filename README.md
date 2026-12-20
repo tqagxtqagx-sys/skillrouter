@@ -117,7 +117,7 @@ python3 benchmarks/token_bench.py --compare benchmarks/token_baseline_v071.json
 
 ## Key Features
 
-- **Zero-Go verified install:** Static `CGO_ENABLED=0` binaries with mandatory SHA-256 checksum verification via [`install.sh`](install.sh), pairing each release binary with the matching `skillctl.py` bundled inside the same release archive.
+- **Zero-Go verified install:** Static `CGO_ENABLED=0` binaries with mandatory SHA-256 checksum verification via [`install.sh`](install.sh), pairing each release binary with the matching standalone `skillctl.pyz` zipapp (plus `skillctl.cmd` wrapper on Windows) bundled inside the same release archive.
 - **Sub-millisecond local retrieval:** BM25F scoring with Unicode/Arabic normalization, calibrated abstention on vague queries, multi-skill diversity reranking, and optional OpenAI-compatible [hybrid semantic search](docs/GUIDE.md#hybrid-semantic-search) (refusing to send `SKILLROUTER_EMBEDDING_API_KEY` over unencrypted remote `http://`).
 - **Unified non-destructive skill pulling (`skillctl pull` & `install_skill`):** Pull skills from native agent folders (`agents`), GitHub repo/`/tree/...`/`/blob/.../SKILL.md` URLs, or local folders/`SKILL.md` into one central library folder (smart default `~/SkillLibrary` or custom path/name). Previews skill names, file lists, and executable-script warnings with dry-run by default and never modifies originals.
 - **Safe smart migration (`skillctl migrate`):** Always protects `.system` / built-in dirs, preserves legitimate `https://github.com/...` `.git` provenance in `skills.lock.json`, supports `--keep-originals` copy-only mode or verified `.tar.gz` archival before pruning duplicates, and never auto-deletes conflicts (`skip`, `keep-both`, or `ask`).

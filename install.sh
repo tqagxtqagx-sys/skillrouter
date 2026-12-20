@@ -242,26 +242,108 @@ install_from_go_source() {
   return 0
 }
 
+write_windows_cmd_wrapper() {
+  dest_cmd="$1"
+  cat > "$dest_cmd" <<'EOF'
+@echo off
+setlocal
+py -3 -c "import sys" >nul 2>nul
+if %errorlevel%==0 (
+  py -3 -B "%~dp0skillctl.pyz" %*
+  exit /b %errorlevel%
+)
+python -c "import sys" >nul 2>nul
+if %errorlevel%==0 (
+  python -B "%~dp0skillctl.pyz" %*
+  exit /b %errorlevel%
+)
+python3 -c "import sys" >nul 2>nul
+if %errorlevel%==0 (
+  python3 -B "%~dp0skillctl.pyz" %*
+  exit /b %errorlevel%
+)
+echo error: Python 3.10+ is required to run skillctl. 1>&2
+exit /b 1
+EOF
+}
+
 install_skillctl() {
-  SKILLCTL_SRC=""
+  SKILLCTL_PYZ_SRC=""
+  SKILLCTL_CMD_SRC=""
+  SKILLCTL_PY_SRC=""
+
   if [ "$INSTALL_MODE" = "prebuilt" ]; then
-    if [ -f "$TMP_DIR/extract/skillctl.py" ]; then
-      SKILLCTL_SRC="$TMP_DIR/extract/skillctl.py"
+    if [ -f "$TMP_DIR/extract/skillctl.pyz" ]; then
+      SKILLCTL_PYZ_SRC="$TMP_DIR/extract/skillctl.pyz"
+      if [ -f "$TMP_DIR/extract/skillctl.cmd" ]; then
+        SKILLCTL_CMD_SRC="$TMP_DIR/extract/skillctl.cmd"
+      fi
+    elif [ -f "$TMP_DIR/extract/skillctl.py" ]; then
+      SKILLCTL_PY_SRC="$TMP_DIR/extract/skillctl.py"
     else
-      echo "note: skillctl.py not bundled inside release archive; skipped installing skillctl CLI to avoid version mismatch with local checkout." >&2
+      echo "note: skillctl.pyz / skillctl.py not bundled inside release archive; skipped installing skillctl CLI to avoid version mismatch with local checkout." >&2
       return 0
     fi
+  elif [ -f "$SCRIPT_DIR/tools/build_skillctl_zipapp.py" ] && [ -f "$SCRIPT_DIR/tools/skillctl_pkg/__init__.py" ]; then
+    PY_BIN=""
+    if command -v python3 >/dev/null 2>&1; then
+      PY_BIN="python3"
+    elif command -v python >/dev/null 2>&1; then
+      PY_BIN="python"
+    fi
+    if [ -z "$PY_BIN" ]; then
+      echo "note: python3 not found locally; skipped building skillctl.pyz CLI." >&2
+      return 0
+    fi
+    if [ "$OS" = "windows" ]; then
+      "$PY_BIN" -B "$SCRIPT_DIR/tools/build_skillctl_zipapp.py" \
+        --pkg-dir "$SCRIPT_DIR/tools/skillctl_pkg" \
+        --output "$TMP_DIR/built-skillctl.pyz" \
+        --cmd-output "$TMP_DIR/built-skillctl.cmd"
+      SKILLCTL_PYZ_SRC="$TMP_DIR/built-skillctl.pyz"
+      SKILLCTL_CMD_SRC="$TMP_DIR/built-skillctl.cmd"
+    else
+      "$PY_BIN" -B "$SCRIPT_DIR/tools/build_skillctl_zipapp.py" \
+        --pkg-dir "$SCRIPT_DIR/tools/skillctl_pkg" \
+        --output "$TMP_DIR/built-skillctl.pyz"
+      SKILLCTL_PYZ_SRC="$TMP_DIR/built-skillctl.pyz"
+    fi
   elif [ -f "$SCRIPT_DIR/tools/skillctl.py" ]; then
-    SKILLCTL_SRC="$SCRIPT_DIR/tools/skillctl.py"
+    SKILLCTL_PY_SRC="$SCRIPT_DIR/tools/skillctl.py"
   fi
 
-  if [ -z "$SKILLCTL_SRC" ]; then
+  mkdir -p "$INSTALL_DIR"
+  if [ -n "$SKILLCTL_PYZ_SRC" ]; then
+    if [ "$OS" = "windows" ]; then
+      cp "$SKILLCTL_PYZ_SRC" "$TMP_DIR/skillctl.pyz"
+      chmod 0755 "$TMP_DIR/skillctl.pyz"
+      mv -f "$TMP_DIR/skillctl.pyz" "$INSTALL_DIR/skillctl.pyz"
+      if [ -n "$SKILLCTL_CMD_SRC" ]; then
+        cp "$SKILLCTL_CMD_SRC" "$TMP_DIR/skillctl.cmd"
+      else
+        write_windows_cmd_wrapper "$TMP_DIR/skillctl.cmd"
+      fi
+      chmod 0755 "$TMP_DIR/skillctl.cmd"
+      mv -f "$TMP_DIR/skillctl.cmd" "$INSTALL_DIR/skillctl.cmd"
+      cp "$INSTALL_DIR/skillctl.pyz" "$TMP_DIR/skillctl"
+      chmod 0755 "$TMP_DIR/skillctl"
+      mv -f "$TMP_DIR/skillctl" "$INSTALL_DIR/skillctl"
+      echo "Installed skillctl CLI -> $INSTALL_DIR/skillctl.cmd ($INSTALL_DIR/skillctl.pyz)"
+    else
+      cp "$SKILLCTL_PYZ_SRC" "$TMP_DIR/skillctl"
+      chmod 0755 "$TMP_DIR/skillctl"
+      mv -f "$TMP_DIR/skillctl" "$INSTALL_DIR/skillctl"
+      echo "Installed skillctl CLI -> $INSTALL_DIR/skillctl"
+    fi
+    return 0
+  fi
+
+  if [ -z "$SKILLCTL_PY_SRC" ]; then
     echo "note: tools/skillctl.py not found locally; skipped installing skillctl CLI." >&2
     return 0
   fi
 
-  mkdir -p "$INSTALL_DIR"
-  cp "$SKILLCTL_SRC" "$TMP_DIR/skillctl"
+  cp "$SKILLCTL_PY_SRC" "$TMP_DIR/skillctl"
   chmod 0755 "$TMP_DIR/skillctl"
   mv -f "$TMP_DIR/skillctl" "$INSTALL_DIR/skillctl"
   echo "Installed skillctl CLI -> $INSTALL_DIR/skillctl"

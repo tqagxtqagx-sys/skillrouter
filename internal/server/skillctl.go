@@ -80,16 +80,44 @@ func ResolveSkillctl(explicit []string) ([]string, error) {
 			exe = resolved
 		}
 		exeDir := filepath.Dir(exe)
-		candidates = append(candidates,
-			filepath.Join(exeDir, "skillctl"),
-			filepath.Join(exeDir, "skillctl.py"),
-		)
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates,
+				filepath.Join(exeDir, "skillctl.pyz"),
+				filepath.Join(exeDir, "skillctl.cmd"),
+				filepath.Join(exeDir, "skillctl"),
+				filepath.Join(exeDir, "skillctl.py"),
+			)
+		} else {
+			candidates = append(candidates,
+				filepath.Join(exeDir, "skillctl"),
+				filepath.Join(exeDir, "skillctl.pyz"),
+				filepath.Join(exeDir, "skillctl.py"),
+			)
+		}
 	}
-	if found, err := exec.LookPath("skillctl"); err == nil {
-		candidates = append(candidates, found)
+	lookNames := []string{"skillctl", "skillctl.pyz"}
+	if runtime.GOOS == "windows" {
+		lookNames = []string{"skillctl.pyz", "skillctl.cmd", "skillctl"}
+	}
+	for _, name := range lookNames {
+		if found, err := exec.LookPath(name); err == nil {
+			candidates = append(candidates, found)
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates, filepath.Join(home, ".local", "bin", "skillctl"))
+		binDir := filepath.Join(home, ".local", "bin")
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates,
+				filepath.Join(binDir, "skillctl.pyz"),
+				filepath.Join(binDir, "skillctl.cmd"),
+				filepath.Join(binDir, "skillctl"),
+			)
+		} else {
+			candidates = append(candidates,
+				filepath.Join(binDir, "skillctl"),
+				filepath.Join(binDir, "skillctl.pyz"),
+			)
+		}
 	}
 
 	for _, cand := range candidates {
@@ -110,15 +138,46 @@ func wrapSkillctlCommand(path string) ([]string, error) {
 	if info.IsDir() {
 		return nil, fmt.Errorf("skillctl path is a directory: %s", path)
 	}
-	needsPython := runtime.GOOS == "windows" || strings.HasSuffix(strings.ToLower(path), ".py") || (info.Mode()&0o111 == 0)
+	lower := strings.ToLower(path)
+	if strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat") {
+		siblingPyz := filepath.Join(filepath.Dir(path), "skillctl.pyz")
+		if pyzInfo, serr := os.Stat(siblingPyz); serr == nil && !pyzInfo.IsDir() {
+			if pyCmd, perr := findPythonCommand(); perr == nil {
+				return append(pyCmd, "-B", siblingPyz), nil
+			}
+		}
+		if runtime.GOOS == "windows" {
+			return []string{"cmd.exe", "/c", path}, nil
+		}
+	}
+	needsPython := runtime.GOOS == "windows" || strings.HasSuffix(lower, ".py") || strings.HasSuffix(lower, ".pyz") || (info.Mode()&0o111 == 0)
 	if !needsPython {
 		return []string{path}, nil
+	}
+	pyCmd, err := findPythonCommand()
+	if err != nil {
+		return nil, err
+	}
+	return append(pyCmd, "-B", path), nil
+}
+
+func findPythonCommand() ([]string, error) {
+	if runtime.GOOS == "windows" {
+		if p, err := exec.LookPath("py"); err == nil {
+			return []string{p, "-3"}, nil
+		}
+		for _, name := range []string{"python", "python3"} {
+			if p, err := exec.LookPath(name); err == nil {
+				return []string{p}, nil
+			}
+		}
+		return nil, errors.New("python3 is required to run skillctl")
 	}
 	pyBin, err := findPythonBinary()
 	if err != nil {
 		return nil, err
 	}
-	return []string{pyBin, "-B", path}, nil
+	return []string{pyBin}, nil
 }
 
 func findPythonBinary() (string, error) {

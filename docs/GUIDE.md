@@ -278,7 +278,7 @@ Two-step safe skill removal from the primary central SkillLibrary (`roots[0]`) w
 
 ## `skillctl` CLI Reference
 
-`skillctl` is a zero-dependency Python 3.10+ stdlib CLI installed to `~/.local/bin/skillctl` by [`install.sh`](../install.sh) (source: `tools/skillctl.py`).
+`skillctl` is a zero-dependency Python 3.10+ stdlib CLI installed to `~/.local/bin/skillctl` by [`install.sh`](../install.sh) as a standalone `skillctl.pyz` zipapp (plus `skillctl.cmd` on Windows; source package: `tools/skillctl_pkg/`, import-compatible shim: `tools/skillctl.py`).
 
 ### Global Options & Environment Variables
 
@@ -651,7 +651,7 @@ SkillRouter builds zero-CGO static binaries (`CGO_ENABLED=0`) for macOS, Linux, 
 | --- | --- | --- | --- | --- |
 | **macOS** | `arm64`, `amd64` | `skillrouter_darwin_<arch>.tar.gz` | **Fully Tested + CI Verified** | Tested end-to-end on real macOS environments (`install.sh` including Rosetta 2 Apple Silicon detection, `skillrouter`, `skillctl`, `connect`, `migrate`, `check-updates`, `schedule-updates`, and live MCP clients) and verified continuously on `macos-latest` in GitHub Actions CI. |
 | **Linux** | `amd64`, `arm64` | `skillrouter_linux_<arch>.tar.gz` | **CI Verified (Prebuilt)** | Full Go (`go test -race ./...`, `go vet ./...`) and Python 3.12 (`unittest`) suites pass on `ubuntu-latest` in GitHub Actions CI, and the `linux/amd64` binary is smoke-checked during releases. Real-world feedback across Linux distros is welcome. |
-| **Windows** | `amd64` | `skillrouter_windows_amd64.zip` | **Cross-Compiled (Prebuilt)** | Cross-compiled in CI with `skillrouter.exe` + `skillctl.py` + SHA-256 checksums. Not yet exhaustively field-tested across all Windows MCP clients—bug reports and testing feedback from Windows users are very welcome. |
+| **Windows** | `amd64` | `skillrouter_windows_amd64.zip` | **Cross-Compiled (Prebuilt)** | Cross-compiled in CI with `skillrouter.exe` + `skillctl.pyz` + `skillctl.cmd` launcher (no `.pyz` file-association dependence) + SHA-256 checksums. Not yet exhaustively field-tested across all Windows MCP clients—bug reports and testing feedback from Windows users are very welcome. |
 
 ### Windows Manual Install (PowerShell)
 
@@ -661,7 +661,7 @@ Windows users without POSIX `sh` can download and verify the latest release dire
 # Download skillrouter_windows_amd64.zip and checksums.txt from:
 # https://github.com/tqagxtqagx-sys/skillrouter/releases/latest
 Get-FileHash .\skillrouter_windows_amd64.zip -Algorithm SHA256
-# Compare the hash with the matching line in checksums.txt, then extract skillrouter.exe and skillctl.py
+# Compare the hash with the matching line in checksums.txt, then extract skillrouter.exe, skillctl.pyz, and skillctl.cmd
 ```
 
 ### Building from Source (Any Platform with Go 1.25+)
@@ -687,7 +687,7 @@ SkillRouter is designed around **fail-closed defaults** and **zero blind deletio
    - `install_skill` defaults to `dry_run: true` (requiring explicit `dry_run: false` after user confirmation) and accepts only `https://github.com/...` URLs (no credentials, query strings, fragments, `git@`, `ext::`, or `..`) or validated local directories.
    - `skillctl check-updates` and `skillctl update` validate `repo_url` from `skills.lock.json` strictly (`https://` only for remote URLs; rejects leading `-`, whitespace/control chars, `ext::`, `git::`, `ssh://`, `http://`, `file://`), always pass `--` before the URL, and enforce `--no-recurse-submodules`, `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `submodule.recurse=false`, `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1`, and execution timeouts (`check-updates` also uses `--no-checkout`).
    - `skillctl remove` refuses to delete the library root (`.` or any path equal to/outside `root.resolve()`), and `create_backup_snapshot` / `skillctl backups restore` reject unsafe snapshot names, path traversal (`..`), root paths (`.`), and escaping symlinks.
-4. **Verified downloads (`install.sh`) & credential transport:** Mandatory SHA-256 verification against `checksums.txt` fails closed immediately on mismatch or missing entries (never falls back silently on tampering), prebuilt release installs pair `skillrouter` strictly with the `skillctl.py` bundled inside the same release archive, and `embed.OpenAICompatible` refuses to send `SKILLROUTER_EMBEDDING_API_KEY` over unencrypted `http://` to non-local hosts.
+4. **Verified downloads (`install.sh`) & credential transport:** Mandatory SHA-256 verification against `checksums.txt` fails closed immediately on mismatch or missing entries (never falls back silently on tampering), prebuilt release installs pair `skillrouter` strictly with the `skillctl.pyz` (or legacy `skillctl.py`) bundled inside the same release archive, and `embed.OpenAICompatible` refuses to send `SKILLROUTER_EMBEDDING_API_KEY` over unencrypted `http://` to non-local hosts.
 5. **Atomic mutations & off-tree safety nets:**
    - Metadata and config writes use same-directory `mkstemp` + `fsync` + `os.replace`.
    - Pre-mutation snapshots (`$SKILLCTL_STATE_DIR/backups/`), duplicate `.tar.gz` archives (`$SKILLCTL_STATE_DIR/archives/`), and external MCP config backups (`$SKILLCTL_STATE_DIR/external-configs/`) are stored outside the skill library tree with `0700` permissions on the state directory.
@@ -808,7 +808,7 @@ Or invoke `"$HOME/.local/bin/skillctl"` and `"$HOME/.local/bin/skillrouter"` by 
 
 ### 5. `install_skill` or `--auto-ingest` Fails with `skillctl CLI not found`
 
-**Cause:** `skillrouter` resolves `skillctl` in this order: `SKILLROUTER_SKILLCTL` env var → sibling `skillctl` / `skillctl.py` next to the `skillrouter` binary → `PATH` → `~/.local/bin/skillctl`. If you moved `skillrouter` alone without `skillctl`, lookup fails.
+**Cause:** `skillrouter` resolves `skillctl` in this order: `SKILLROUTER_SKILLCTL` env var → sibling `skillctl` / `skillctl.pyz` / `skillctl.cmd` / `skillctl.py` next to the `skillrouter` binary → `PATH` → `~/.local/bin/skillctl`. If you moved `skillrouter` alone without `skillctl`, lookup fails.
 
 **Fix:** Re-run `./install.sh` so both `~/.local/bin/skillrouter` and `~/.local/bin/skillctl` sit together, or set `SKILLROUTER_SKILLCTL=/path/to/skillctl` in your MCP server environment.
 

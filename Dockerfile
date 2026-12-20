@@ -22,16 +22,18 @@ WORKDIR /app
 
 COPY --from=builder /out/skillrouter /usr/local/bin/skillrouter
 COPY tools/skillctl.py /app/tools/skillctl.py
+COPY tools/skillctl_pkg /app/tools/skillctl_pkg
+COPY tools/build_skillctl_zipapp.py /app/tools/build_skillctl_zipapp.py
 COPY examples /app/examples
 
-RUN printf '#!/bin/sh\nexec python3 -B /app/tools/skillctl.py "$@"\n' > /usr/local/bin/skillctl \
+RUN python3 -B /app/tools/build_skillctl_zipapp.py --pkg-dir /app/tools/skillctl_pkg --output /usr/local/bin/skillctl \
     && for f in /app/examples/*/SKILL.md.example; do [ -f "$f" ] && mv "$f" "${f%.example}"; done \
     && chmod 0755 /usr/local/bin/skillrouter /usr/local/bin/skillctl /app/tools/skillctl.py \
     && chown -R skillrouter:skillrouter /app /home/skillrouter
 
 ENV HOME=/home/skillrouter \
     PYTHONDONTWRITEBYTECODE=1 \
-    SKILLROUTER_SKILLCTL=/app/tools/skillctl.py
+    SKILLROUTER_SKILLCTL=/usr/local/bin/skillctl
 
 USER skillrouter
 

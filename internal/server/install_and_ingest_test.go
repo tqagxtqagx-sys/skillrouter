@@ -1410,3 +1410,75 @@ func TestRemoveSkillDryRunConfirmTokenBackupRestoreAndProtections(t *testing.T) 
 		t.Fatal("outside symlink target was unexpectedly modified")
 	}
 }
+
+func TestResolveAndRunSkillctlZipappAndWindowsCmdWrapper(t *testing.T) {
+	pyBin, err := findPythonBinary()
+	if err != nil {
+		t.Skipf("python3 not available: %v", err)
+	}
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("failed locating test file path")
+	}
+	repoRoot := filepath.Join(filepath.Dir(thisFile), "..", "..")
+	builder := filepath.Join(repoRoot, "tools", "build_skillctl_zipapp.py")
+	pkgDir := filepath.Join(repoRoot, "tools", "skillctl_pkg")
+
+	tmp := t.TempDir()
+	pyzPath := filepath.Join(tmp, "skillctl.pyz")
+	cmdPath := filepath.Join(tmp, "skillctl.cmd")
+	buildCmd := exec.Command(pyBin, "-B", builder, "--pkg-dir", pkgDir, "--output", pyzPath, "--cmd-output", cmdPath)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build_skillctl_zipapp.py failed: %v\n%s", err, string(out))
+	}
+
+	// wrapSkillctlCommand wraps .pyz with python -B (no file-association dependence)
+	wrappedPyz, err := wrapSkillctlCommand(pyzPath)
+	if err != nil {
+		t.Fatalf("wrapSkillctlCommand(.pyz) failed: %v", err)
+	}
+	if len(wrappedPyz) < 3 || wrappedPyz[len(wrappedPyz)-2] != "-B" || wrappedPyz[len(wrappedPyz)-1] != pyzPath {
+		t.Fatalf("unexpected wrapped .pyz command: %v", wrappedPyz)
+	}
+
+	// wrapSkillctlCommand on .cmd prefers sibling skillctl.pyz via python -B
+	wrappedCmd, err := wrapSkillctlCommand(cmdPath)
+	if err != nil {
+		t.Fatalf("wrapSkillctlCommand(.cmd) failed: %v", err)
+	}
+	if len(wrappedCmd) < 3 || wrappedCmd[len(wrappedCmd)-1] != pyzPath {
+		t.Fatalf("expected .cmd wrapper to resolve sibling skillctl.pyz, got %v", wrappedCmd)
+	}
+
+	// End-to-end: Engine using SKILLROUTER_SKILLCTL=<zipapp> runs install_skill dry-run + apply cleanly.
+	t.Setenv("SKILLROUTER_SKILLCTL", pyzPath)
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+	lib := filepath.Join(tmp, "Lib")
+	if err := os.MkdirAll(lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cand := filepath.Join(tmp, "incoming", "zipapp-demo")
+	writeTestSkill(t, cand, "zipapp-demo", "Verify skillctl.pyz via Go Engine", "# Zipapp Demo")
+
+	resolved, err := ResolveSkillctl(nil)
+	if err != nil {
+		t.Fatalf("ResolveSkillctl(SKILLROUTER_SKILLCTL=.pyz) failed: %v", err)
+	}
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(resolved)
+
+	_, preview, err := engine.installSkill(context.Background(), nil, installSkillInput{Source: cand})
+	if err != nil || !preview.DryRun || len(preview.Installed) != 1 || preview.Installed[0].Name != "zipapp-demo" {
+		t.Fatalf("unexpected zipapp install preview: %+v err=%v", preview, err)
+	}
+	_, applied, err := engine.installSkill(context.Background(), nil, installSkillInput{Source: cand, DryRun: boolPtr(false)})
+	if err != nil || applied.DryRun || applied.Status != "ok" {
+		t.Fatalf("unexpected zipapp install apply: %+v err=%v", applied, err)
+	}
+	if _, err := os.Stat(filepath.Join(lib, "zipapp-demo", "SKILL.md")); err != nil {
+		t.Fatalf("expected skill installed via zipapp: %v", err)
+	}
+}

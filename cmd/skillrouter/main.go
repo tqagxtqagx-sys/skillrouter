@@ -33,6 +33,7 @@ func main() {
 	flag.Var(&dirs, "skills-dir", "directory containing Agent Skills; repeat for multiple roots")
 	embeddingURL := flag.String("embedding-url", env("SKILLROUTER_EMBEDDING_URL", ""), "OpenAI-compatible embeddings endpoint; unset for local lexical retrieval")
 	embeddingModel := flag.String("embedding-model", env("SKILLROUTER_EMBEDDING_MODEL", ""), "embedding model name")
+	cacheDir := flag.String("cache-dir", env("SKILLROUTER_CACHE_DIR", ""), "directory for persistent incremental embedding cache; defaults to OS user cache dir")
 	maxBytes := flag.Int64("max-file-bytes", 1<<20, "maximum SKILL.md/resource file size")
 	autoIngest := flag.Bool("auto-ingest", false, "periodically ingest newly installed skills from native agent folders into the primary root (opt-in; default false)")
 	autoIngestInterval := flag.Duration("auto-ingest-interval", server.DefaultAutoIngestInterval, "polling interval for --auto-ingest (default 30s)")
@@ -59,13 +60,19 @@ func main() {
 	}
 
 	var embedder search.Embedder
+	var embedCache search.VectorCache
 	if *embeddingURL != "" || *embeddingModel != "" {
 		if *embeddingURL == "" || *embeddingModel == "" {
 			log.Fatal("--embedding-url and --embedding-model must be provided together")
 		}
 		embedder = &embed.OpenAICompatible{URL: *embeddingURL, Model: *embeddingModel, APIKey: os.Getenv("SKILLROUTER_EMBEDDING_API_KEY")}
+		if dc, err := embed.NewDiskCache(*cacheDir); err == nil {
+			embedCache = dc
+		} else {
+			log.Printf("warning: embedding cache unavailable (%v); using in-memory embeddings only", err)
+		}
 	}
-	engine, err := server.NewEngine(dirs, *maxBytes, embedder)
+	engine, err := server.NewEngineWithCache(dirs, *maxBytes, embedder, embedCache)
 	if err != nil {
 		log.Fatalf("initialize skillrouter: %v", err)
 	}

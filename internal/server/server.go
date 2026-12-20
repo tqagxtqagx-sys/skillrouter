@@ -15,6 +15,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/embed"
 	"github.com/tqagxtqagx-sys/skillrouter/internal/search"
 	"golang.org/x/sync/singleflight"
 )
@@ -57,20 +58,32 @@ type Engine struct {
 	roots         []string
 	maxBytes      int64
 	embedder      search.Embedder
+	embedCache    search.VectorCache
 	skillctlCmd   []string
 	snapshot      *catalog.Snapshot
 	index         *search.Index
 }
 
 func NewEngine(roots []string, maxBytes int64, embedder search.Embedder) (*Engine, error) {
+	var cache search.VectorCache
+	if embedder != nil {
+		if dc, err := embed.NewDiskCache(""); err == nil {
+			cache = dc
+		}
+	}
+	return NewEngineWithCache(roots, maxBytes, embedder, cache)
+}
+
+func NewEngineWithCache(roots []string, maxBytes int64, embedder search.Embedder, cache search.VectorCache) (*Engine, error) {
 	if maxBytes <= 0 {
 		maxBytes = catalog.DefaultMaxFileBytes
 	}
 	e := &Engine{
-		roots:    roots,
-		maxBytes: maxBytes,
-		embedder: embedder,
-		statTTL:  defaultStatTTL,
+		roots:      roots,
+		maxBytes:   maxBytes,
+		embedder:   embedder,
+		embedCache: cache,
+		statTTL:    defaultStatTTL,
 	}
 	if _, err := rand.Read(e.confirmSecret[:]); err != nil {
 		return nil, fmt.Errorf("init confirm secret: %w", err)
@@ -122,7 +135,7 @@ func (e *Engine) reloadLocked(force bool) error {
 	if err != nil {
 		return err
 	}
-	index, err := search.New(snapshot, e.embedder)
+	index, err := search.NewWithCache(snapshot, e.embedder, e.embedCache)
 	if err != nil {
 		return err
 	}
@@ -212,6 +225,8 @@ type healthOutput struct {
 	Stale             bool                `json:"stale,omitempty"`
 	SearchMode        string              `json:"search_mode"`
 	EmbeddingBackend  string              `json:"embedding_backend,omitempty"`
+	CacheHits         *int                `json:"cache_hits,omitempty"`
+	CacheMisses       *int                `json:"cache_misses,omitempty"`
 	SemanticError     string              `json:"semantic_error,omitempty"`
 	DriftError        string              `json:"drift_error,omitempty"`
 	Shadowed          map[string][]string `json:"shadowed,omitempty"`
@@ -222,9 +237,11 @@ type healthOutput struct {
 }
 
 type reindexOutput struct {
-	Status string `json:"status"`
-	Skills int    `json:"skills"`
-	Mode   string `json:"mode"`
+	Status      string `json:"status"`
+	Skills      int    `json:"skills"`
+	Mode        string `json:"mode"`
+	CacheHits   *int   `json:"cache_hits,omitempty"`
+	CacheMisses *int   `json:"cache_misses,omitempty"`
 }
 
 type installSkillInput struct {
@@ -678,6 +695,13 @@ func (e *Engine) health(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (
 		now = e.nowFunc().UTC()
 	}
 	lastCheckAt, updatesDue := readUpdateCheckStatus(primaryRoot, now)
+	var cacheHits, cacheMisses *int
+	if e.embedder != nil {
+		h := idx.CacheHits()
+		m := idx.CacheMisses()
+		cacheHits = &h
+		cacheMisses = &m
+	}
 	return nil, healthOutput{
 		Status:            status,
 		Skills:            len(snapshot.Skills),
@@ -685,6 +709,8 @@ func (e *Engine) health(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (
 		Stale:             stale,
 		SearchMode:        mode,
 		EmbeddingBackend:  backend,
+		CacheHits:         cacheHits,
+		CacheMisses:       cacheMisses,
 		SemanticError:     idx.SemanticError(),
 		DriftError:        driftMessage,
 		Shadowed:          snapshot.Shadowed,
@@ -705,8 +731,21 @@ func (e *Engine) reindex(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) 
 	if e.index.SemanticEnabled() {
 		mode = "hybrid"
 	}
+	var cacheHits, cacheMisses *int
+	if e.embedder != nil {
+		h := e.index.CacheHits()
+		m := e.index.CacheMisses()
+		cacheHits = &h
+		cacheMisses = &m
+	}
 	e.mu.RUnlock()
-	return nil, reindexOutput{Status: "ok", Skills: count, Mode: mode}, nil
+	return nil, reindexOutput{
+		Status:      "ok",
+		Skills:      count,
+		Mode:        mode,
+		CacheHits:   cacheHits,
+		CacheMisses: cacheMisses,
+	}, nil
 }
 
 func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input installSkillInput) (*mcp.CallToolResult, installSkillOutput, error) {

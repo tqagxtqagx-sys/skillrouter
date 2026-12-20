@@ -4,14 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tqagxtqagx-sys/skillrouter/internal/catalog"
+	"github.com/tqagxtqagx-sys/skillrouter/internal/embed"
 )
 
 func TestNewEngineNormalizesDefaultFileLimit(t *testing.T) {
@@ -652,5 +657,201 @@ func TestListSkillsPaginationFiltersAnd160CharCapOverMCP(t *testing.T) {
 	}
 	if len(maxOut.Skills) != 100 || maxOut.Total != 105 || !maxOut.Truncated || maxOut.NextOffset != 100 {
 		t.Fatalf("expected limit clamped to 100 of 105, got len=%d total=%d trunc=%v next=%d", len(maxOut.Skills), maxOut.Total, maxOut.Truncated, maxOut.NextOffset)
+	}
+}
+
+func TestIncrementalEmbeddingsCacheReindexPartialUpdateCorruptAndPerms(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "skillrouter-cache")
+	t.Setenv("SKILLROUTER_CACHE_DIR", cacheDir)
+
+	writeSk := func(name, desc, body string) {
+		dir := filepath.Join(root, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		raw := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n%s\n", name, desc, body)
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSk("alpha-db", "Plan safe database schema migrations", "# Alpha DB v1")
+	writeSk("beta-api", "Design REST API cursor pagination", "# Beta API v1")
+	writeSk("gamma-sec", "Audit code diffs for security vulnerabilities", "# Gamma Sec v1")
+
+	var mu sync.Mutex
+	var recordedBatches [][]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Model string   `json:"model"`
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		recordedBatches = append(recordedBatches, append([]string(nil), req.Input...))
+		mu.Unlock()
+
+		data := make([]map[string]any, len(req.Input))
+		for idx, txt := range req.Input {
+			vec := []float64{0.1, 0.2, 0.3}
+			if strings.Contains(txt, "alpha-db") {
+				vec = []float64{1, 0, 0}
+			} else if strings.Contains(txt, "beta-api") {
+				vec = []float64{0, 1, 0}
+			} else if strings.Contains(txt, "gamma-sec") {
+				vec = []float64{0, 0, 1}
+			}
+			data[idx] = map[string]any{"index": idx, "embedding": vec}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+
+	takeBatches := func() [][]string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := recordedBatches
+		recordedBatches = nil
+		return out
+	}
+
+	embedder := &embed.OpenAICompatible{URL: srv.URL, Model: "test-embed-v1"}
+
+	// First cold startup embeds all 3 skills (0 hits, 3 misses) and writes cache atomically.
+	engine, err := NewEngine([]string{root}, 0, embedder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches := takeBatches()
+	if len(batches) != 1 || len(batches[0]) != 3 {
+		t.Fatalf("expected 1 HTTP batch with 3 texts on cold start, got %+v", batches)
+	}
+
+	session, cleanup := connectInMemoryMCP(t, engine)
+	defer cleanup()
+
+	hColdRaw, hCold := callToolRawJSON(t, session, "health", map[string]any{})
+	if hCold["search_mode"] != "hybrid" || hCold["cache_hits"] != float64(0) || hCold["cache_misses"] != float64(3) {
+		t.Fatalf("expected cold health cache_hits=0 cache_misses=3, got: %s", hColdRaw)
+	}
+
+	// Acceptance (4): user-only permissions on cache dir (0700) and cache file (0600) on POSIX.
+	dc, err := embed.NewDiskCache(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheFile := dc.CacheFilePath(embedder.ID())
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Stat(cacheDir)
+		if err != nil || dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("expected cache dir mode 0700, got %v err=%v", dirInfo.Mode().Perm(), err)
+		}
+		fileInfo, err := os.Stat(cacheFile)
+		if err != nil || fileInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected cache file mode 0600, got %v err=%v", fileInfo.Mode().Perm(), err)
+		}
+	}
+
+	// Acceptance (1): reindex with NO changes makes 0 HTTP calls and reports cache_hits=3, cache_misses=0.
+	reRaw, reObj := callToolRawJSON(t, session, "reindex", map[string]any{})
+	if got := takeBatches(); len(got) != 0 {
+		t.Fatalf("expected 0 HTTP calls on unchanged reindex, got %+v", got)
+	}
+	if reObj["mode"] != "hybrid" || reObj["cache_hits"] != float64(3) || reObj["cache_misses"] != float64(0) {
+		t.Fatalf("expected reindex cache_hits=3 cache_misses=0, got: %s", reRaw)
+	}
+	hWarmRaw, hWarm := callToolRawJSON(t, session, "health", map[string]any{})
+	if hWarm["cache_hits"] != float64(3) || hWarm["cache_misses"] != float64(0) {
+		t.Fatalf("expected health cache_hits=3 cache_misses=0 after warm reindex, got: %s", hWarmRaw)
+	}
+
+	// Cold restart (brand-new Engine reading same disk cache) also makes 0 HTTP calls.
+	engine2, err := NewEngine([]string{root}, 0, embedder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := takeBatches(); len(got) != 0 {
+		t.Fatalf("expected 0 HTTP calls on fresh Engine with warm disk cache, got %+v", got)
+	}
+	_, hRestart, err := engine2.health(context.Background(), nil, struct{}{})
+	if err != nil || hRestart.CacheHits == nil || *hRestart.CacheHits != 3 || hRestart.CacheMisses == nil || *hRestart.CacheMisses != 0 {
+		t.Fatalf("expected restart health cache_hits=3 cache_misses=0, got %+v err=%v", hRestart, err)
+	}
+
+	// Acceptance (2): edit ONLY beta-api -> reindex embeds ONLY beta-api (1 HTTP call, 1 input text).
+	writeSk("beta-api", "Design REST API cursor pagination", "# Beta API v2 updated")
+	reModRaw, reMod := callToolRawJSON(t, session, "reindex", map[string]any{})
+	modBatches := takeBatches()
+	if len(modBatches) != 1 || len(modBatches[0]) != 1 || !strings.Contains(modBatches[0][0], "Beta API v2 updated") {
+		t.Fatalf("expected exactly 1 HTTP call embedding only changed beta-api, got %+v", modBatches)
+	}
+	if reMod["cache_hits"] != float64(2) || reMod["cache_misses"] != float64(1) {
+		t.Fatalf("expected cache_hits=2 cache_misses=1 after 1 skill edit, got: %s", reModRaw)
+	}
+
+	// Acceptance (3a): corrupt/truncated cache JSON triggers safe full rebuild without crashing.
+	if err := os.WriteFile(cacheFile, []byte(`{"schema_version":1,"vectors":{"broken":[0.1,`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reCorruptRaw, reCorrupt := callToolRawJSON(t, session, "reindex", map[string]any{})
+	corruptBatches := takeBatches()
+	if len(corruptBatches) != 1 || len(corruptBatches[0]) != 3 {
+		t.Fatalf("expected full 3-skill rebuild after corrupt cache, got %+v", corruptBatches)
+	}
+	if reCorrupt["mode"] != "hybrid" || reCorrupt["cache_hits"] != float64(0) || reCorrupt["cache_misses"] != float64(3) {
+		t.Fatalf("expected cache_hits=0 cache_misses=3 on corrupt rebuild, got: %s", reCorruptRaw)
+	}
+	// Immediately after rebuild, next reindex hits 100% cache with 0 HTTP calls.
+	_, _ = callToolRawJSON(t, session, "reindex", map[string]any{})
+	if got := takeBatches(); len(got) != 0 {
+		t.Fatalf("expected 0 HTTP calls after corrupt cache self-healed, got %+v", got)
+	}
+
+	// Acceptance (3b): incomplete cache (only 1 of 3 skills persisted) re-embeds only the 2 missing skills.
+	rawValid, err := os.ReadFile(cacheFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsedCache struct {
+		SchemaVersion int                  `json:"schema_version"`
+		EmbeddingID   string               `json:"embedding_id"`
+		Dim           int                  `json:"dim"`
+		Vectors       map[string][]float64 `json:"vectors"`
+	}
+	if err := json.Unmarshal(rawValid, &parsedCache); err != nil {
+		t.Fatal(err)
+	}
+	alphaFP := engine.snapshot.Skills["alpha-db"].Fingerprint
+	parsedCache.Vectors = map[string][]float64{alphaFP: parsedCache.Vectors[alphaFP]}
+	partialBytes, err := json.Marshal(parsedCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cacheFile, partialBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rePartRaw, rePart := callToolRawJSON(t, session, "reindex", map[string]any{})
+	partBatches := takeBatches()
+	if len(partBatches) != 1 || len(partBatches[0]) != 2 {
+		t.Fatalf("expected 1 HTTP call for only 2 missing skills on incomplete cache, got %+v", partBatches)
+	}
+	if rePart["cache_hits"] != float64(1) || rePart["cache_misses"] != float64(2) {
+		t.Fatalf("expected cache_hits=1 cache_misses=2 on incomplete cache, got: %s", rePartRaw)
+	}
+
+	// Lexical engine omits cache_hits and cache_misses cleanly from health and reindex JSON.
+	lexEngine, err := NewEngine([]string{root}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lexSess, lexCleanup := connectInMemoryMCP(t, lexEngine)
+	defer lexCleanup()
+	lexHRaw, _ := callToolRawJSON(t, lexSess, "health", map[string]any{})
+	lexRRaw, _ := callToolRawJSON(t, lexSess, "reindex", map[string]any{})
+	if strings.Contains(lexHRaw, "cache_hits") || strings.Contains(lexRRaw, "cache_hits") {
+		t.Fatalf("expected cache_hits omitted in lexical mode, got health=%s reindex=%s", lexHRaw, lexRRaw)
 	}
 }

@@ -206,6 +206,85 @@ func TestSearchDefaultLimitIsThree(t *testing.T) {
 	}
 }
 
+type countingEmbedder struct {
+	id    string
+	dim   int
+	calls [][]string
+}
+
+func (c *countingEmbedder) ID() string { return c.id }
+func (c *countingEmbedder) Embed(texts []string) ([][]float64, error) {
+	cp := append([]string(nil), texts...)
+	c.calls = append(c.calls, cp)
+	out := make([][]float64, len(texts))
+	for i := range texts {
+		vec := make([]float64, c.dim)
+		vec[i%c.dim] = 1.0
+		out[i] = vec
+	}
+	return out, nil
+}
+
+type memVectorCache struct {
+	store map[string]map[string][]float64
+}
+
+func (m *memVectorCache) Load(embeddingID string) (map[string][]float64, error) {
+	if m.store == nil || m.store[embeddingID] == nil {
+		return map[string][]float64{}, nil
+	}
+	cp := make(map[string][]float64, len(m.store[embeddingID]))
+	for k, v := range m.store[embeddingID] {
+		vc := append([]float64(nil), v...)
+		cp[k] = vc
+	}
+	return cp, nil
+}
+
+func (m *memVectorCache) Save(embeddingID string, vectors map[string][]float64) error {
+	if m.store == nil {
+		m.store = map[string]map[string][]float64{}
+	}
+	if m.store[embeddingID] == nil {
+		m.store[embeddingID] = map[string][]float64{}
+	}
+	for k, v := range vectors {
+		m.store[embeddingID][k] = append([]float64(nil), v...)
+	}
+	return nil
+}
+
+func TestIncrementalCacheDimensionMismatchRebuildsSafely(t *testing.T) {
+	snap := &catalog.Snapshot{
+		Skills: map[string]catalog.Skill{
+			"alpha": {Name: "alpha", Description: "Alpha", Body: "body a", Fingerprint: "aaaa"},
+			"beta":  {Name: "beta", Description: "Beta", Body: "body b", Fingerprint: "bbbb"},
+		},
+		Names: []string{"alpha", "beta"},
+	}
+	cache := &memVectorCache{}
+	// Seed alpha with a 2-dim vector while embedder now returns 4-dim vectors.
+	_ = cache.Save("model-v1", map[string][]float64{"aaaa": {1, 0}})
+
+	emb := &countingEmbedder{id: "model-v1", dim: 4}
+	idx, err := NewWithCache(snap, emb, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !idx.SemanticEnabled() || idx.CacheHits() != 0 || idx.CacheMisses() != 2 {
+		t.Fatalf("expected clean dimension-mismatch full rebuild, got sem=%v hits=%d misses=%d err=%q", idx.SemanticEnabled(), idx.CacheHits(), idx.CacheMisses(), idx.SemanticError())
+	}
+	// Second load hits 100% cache with 0 embed calls.
+	emb.calls = nil
+	idx2, err := NewWithCache(snap, emb, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(emb.calls) != 0 || idx2.CacheHits() != 2 || idx2.CacheMisses() != 0 {
+		t.Fatalf("expected 0 embed calls after rebuild, got calls=%d hits=%d misses=%d", len(emb.calls), idx2.CacheHits(), idx2.CacheMisses())
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

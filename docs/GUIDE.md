@@ -76,6 +76,7 @@ SkillRouter also registers an MCP resource at `skillrouter://find-skills` contai
 | `--embedding-url <url>` | `SKILLROUTER_EMBEDDING_URL` | *(unset)* | OpenAI-compatible `/v1/embeddings` endpoint for hybrid mode. |
 | `--embedding-model <model>` | `SKILLROUTER_EMBEDDING_MODEL` | *(unset)* | Embedding model name (must be paired with `--embedding-url`). |
 | *(env only)* | `SKILLROUTER_EMBEDDING_API_KEY` | *(unset)* | Optional Bearer token sent to the embeddings endpoint (rejected over remote `http://`; `http://` allowed only for `localhost`, `127.0.0.1`, `[::1]`). |
+| `--cache-dir <dir>` | `SKILLROUTER_CACHE_DIR` | OS user cache dir (`os.UserCacheDir()/skillrouter`) | Persistent cross-platform incremental embedding cache directory (`0700`/`0600` POSIX; current-user ACL Windows). |
 | `--max-file-bytes <bytes>` | — | `1048576` (1 MiB) | Maximum `SKILL.md` size accepted during catalogue load. |
 | `--auto-ingest` | — | `false` | Opt-in background watcher for native agent skill folders. |
 | `--auto-ingest-interval <dur>` | — | `30s` | Polling interval when `--auto-ingest` is enabled. |
@@ -224,7 +225,7 @@ Inspect server status, indexed skill count, search mode, disk drift, shadowed co
 - **Arguments:** none (`{}`).
 - **Response fields:**
   - `status`: `"ok"` or `"degraded"` (degraded if `drift_error`, `semantic_error`, `invalid_count > 0`, or `shadowed` collisions exist).
-  - `skills`, `roots`, `stale`, `search_mode` (`"lexical"` or `"hybrid"`), `embedding_backend`, `semantic_error`, `drift_error`, `shadowed`, `invalid_count`, `invalid_skills`.
+  - `skills`, `roots`, `stale`, `search_mode` (`"lexical"` or `"hybrid"`), `embedding_backend`, `cache_hits` / `cache_misses` (when hybrid embeddings are enabled), `semantic_error`, `drift_error`, `shadowed`, `invalid_count`, `invalid_skills`.
   - `last_update_check_at`: ISO-8601 UTC timestamp from `$SKILLCTL_STATE_DIR/update_check_state.json` (omitted if never checked).
   - `updates_check_due`: `true` if 7+ days have elapsed since `last_update_check_at` or no check has been recorded yet.
 
@@ -233,7 +234,7 @@ Inspect server status, indexed skill count, search mode, disk drift, shadowed co
 Force an immediate full rescan of all configured `--skills-dir` roots and rebuild the in-memory lexical (and semantic, if enabled) index.
 
 - **Arguments:** none (`{}`).
-- **Response fields:** `status` (`"ok"`), `skills` (integer count), `mode` (`"lexical"` or `"hybrid"`).
+- **Response fields:** `status` (`"ok"`), `skills` (integer count), `mode` (`"lexical"` or `"hybrid"`), plus `cache_hits` and `cache_misses` when hybrid embeddings are enabled (unchanged skills load from disk cache with 0 API calls).
 
 ### 8. `list_skills`
 
@@ -635,7 +636,7 @@ Or pass `--embedding-url` and `--embedding-model` directly in your MCP server `a
 
 **How hybrid mode operates:**
 
-- Embeds skills in batches of **32** (60-second HTTP timeout per batch) on index load/reload.
+- Embeds skills in batches of **32** (60-second HTTP timeout per batch) on index load/reload, backed by a **persistent cross-platform incremental cache** stored under `os.UserCacheDir()/skillrouter` (override via `--cache-dir` or `SKILLROUTER_CACHE_DIR`; `0700`/`0600` on POSIX, protected current-user ACL on Windows). Vectors are keyed by `(embedding_id, content_sha256)` with atomic writes: unchanged skills load locally with **0 HTTP calls**, only new or edited skills are re-embedded, corrupt or incomplete cache files safely rebuild without crashing, and `health()` / `reindex()` report `cache_hits` and `cache_misses`.
 - **Credential transport protection:** Refuses to transmit `SKILLROUTER_EMBEDDING_API_KEY` over unencrypted `http://` to non-local hosts (`http://` with an API key is permitted only for `localhost`, `127.0.0.1`, or `[::1]`; use `https://` for remote endpoints).
 - Combines calibrated lexical and cosine semantic scores: `final = 0.4 * lexical + 0.6 * semantic`, abstaining when `final <= 0.15`.
 - **Automatic lexical fallback:** If the embedding endpoint is unreachable or returns an error at startup or query time, SkillRouter degrades gracefully to lexical search instead of failing tool calls, and surfaces the exact reason in `health()` (`semantic_error`) and search responses (`degraded_reason`).

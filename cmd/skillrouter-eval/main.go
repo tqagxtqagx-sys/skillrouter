@@ -68,6 +68,7 @@ func main() {
 		log.Fatal(outputError(err, *aggregateOnly, "protected corpus validation failed"))
 	}
 	var embedder search.Embedder
+	var embedCache search.VectorCache
 	if *embeddingURL != "" || *embeddingModel != "" {
 		if *embeddingURL == "" || *embeddingModel == "" {
 			log.Fatal("--embedding-url and --embedding-model must be supplied together")
@@ -77,8 +78,11 @@ func main() {
 			Model:  *embeddingModel,
 			APIKey: os.Getenv("SKILLROUTER_EMBEDDING_API_KEY"),
 		}
+		if dc, err := embed.NewDiskCache(""); err == nil {
+			embedCache = dc
+		}
 	}
-	index, err := search.New(snapshot, embedder)
+	index, err := search.NewWithCache(snapshot, embedder, embedCache)
 	if err != nil {
 		log.Fatal(err)
 	}

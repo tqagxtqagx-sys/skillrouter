@@ -1,6 +1,8 @@
 package search
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
 	"sort"
 	"strings"
@@ -22,6 +24,12 @@ type Embedder interface {
 	ID() string
 }
 
+// VectorCache persists skill embedding vectors keyed by (embedding_id, content_sha256).
+type VectorCache interface {
+	Load(embeddingID string) (map[string][]float64, error)
+	Save(embeddingID string, vectors map[string][]float64) error
+}
+
 type Index struct {
 	snapshot      *catalog.Snapshot
 	docs          []doc
@@ -33,6 +41,9 @@ type Index struct {
 	semanticOK    bool
 	embeddingID   string
 	semanticError string
+	cacheHits     int
+	cacheMisses   int
+	cacheError    string
 }
 
 type doc struct {
@@ -46,6 +57,10 @@ type doc struct {
 }
 
 func New(snapshot *catalog.Snapshot, embedder Embedder) (*Index, error) {
+	return NewWithCache(snapshot, embedder, nil)
+}
+
+func NewWithCache(snapshot *catalog.Snapshot, embedder Embedder, cache VectorCache) (*Index, error) {
 	i := &Index{snapshot: snapshot, df: map[string]int{}, embedder: embedder, vectors: map[string][]float64{}}
 	totalLen := 0.0
 	totalHeadLen := 0.0
@@ -72,24 +87,153 @@ func New(snapshot *catalog.Snapshot, embedder Embedder) (*Index, error) {
 	}
 
 	if embedder != nil && len(snapshot.Names) > 0 {
-		texts := make([]string, 0, len(snapshot.Names))
-		for _, name := range snapshot.Names {
-			s := snapshot.Skills[name]
-			body := truncateUTF8Bytes(s.Body, 12000)
-			texts = append(texts, s.Name+"\n"+s.Description+"\n"+body)
-		}
-		vectors, err := embedder.Embed(texts)
-		if err != nil {
-			i.semanticError = err.Error()
-		} else if len(vectors) == len(snapshot.Names) {
-			for n, vector := range vectors {
-				i.vectors[snapshot.Names[n]] = vector
-			}
-			i.semanticOK = true
-			i.embeddingID = embedder.ID()
-		}
+		i.loadOrComputeEmbeddings(snapshot, embedder, cache)
 	}
 	return i, nil
+}
+
+func (i *Index) loadOrComputeEmbeddings(snapshot *catalog.Snapshot, embedder Embedder, cache VectorCache) {
+	embID := embedder.ID()
+	var cached map[string][]float64
+	if cache != nil {
+		loaded, err := cache.Load(embID)
+		if err != nil {
+			i.cacheError = err.Error()
+		} else {
+			cached = loaded
+		}
+	}
+
+	type skillEmbItem struct {
+		name string
+		hash string
+		text string
+	}
+	items := make([]skillEmbItem, 0, len(snapshot.Names))
+	var missItems []skillEmbItem
+	var missTexts []string
+	cachedDim := 0
+
+	for _, name := range snapshot.Names {
+		s := snapshot.Skills[name]
+		body := truncateUTF8Bytes(s.Body, 12000)
+		text := s.Name + "\n" + s.Description + "\n" + body
+		hash := skillEmbeddingHash(s, text)
+		item := skillEmbItem{name: name, hash: hash, text: text}
+		items = append(items, item)
+
+		if vec, ok := cached[hash]; ok && validEmbeddingVector(vec) && (cachedDim == 0 || len(vec) == cachedDim) {
+			if cachedDim == 0 {
+				cachedDim = len(vec)
+			}
+			i.vectors[name] = vec
+			i.cacheHits++
+		} else {
+			missItems = append(missItems, item)
+			missTexts = append(missTexts, text)
+			i.cacheMisses++
+		}
+	}
+
+	if len(missTexts) == 0 {
+		i.semanticOK = true
+		i.embeddingID = embID
+		return
+	}
+
+	vectors, err := embedder.Embed(missTexts)
+	if err != nil {
+		i.vectors = map[string][]float64{}
+		i.semanticError = err.Error()
+		return
+	}
+	if len(vectors) != len(missItems) {
+		i.vectors = map[string][]float64{}
+		i.semanticError = "embedding count mismatch"
+		return
+	}
+
+	newDim := 0
+	for idx, vec := range vectors {
+		if !validEmbeddingVector(vec) {
+			i.vectors = map[string][]float64{}
+			i.semanticError = "embedding endpoint returned invalid vector"
+			return
+		}
+		if newDim == 0 {
+			newDim = len(vec)
+		} else if len(vec) != newDim {
+			i.vectors = map[string][]float64{}
+			i.semanticError = "embedding endpoint returned inconsistent vector dimensions"
+			return
+		}
+		i.vectors[missItems[idx].name] = vec
+	}
+
+	// If cached vectors had a different dimension than freshly returned vectors
+	// (e.g. model updated to new dimension under same ID), rebuild all skills cleanly.
+	if cachedDim > 0 && newDim > 0 && cachedDim != newDim {
+		allTexts := make([]string, len(items))
+		for idx, it := range items {
+			allTexts[idx] = it.text
+		}
+		rebuilt, rerr := embedder.Embed(allTexts)
+		if rerr != nil || len(rebuilt) != len(items) {
+			i.vectors = map[string][]float64{}
+			if rerr != nil {
+				i.semanticError = rerr.Error()
+			} else {
+				i.semanticError = "embedding count mismatch during dimension rebuild"
+			}
+			return
+		}
+		i.vectors = make(map[string][]float64, len(items))
+		for idx, vec := range rebuilt {
+			if !validEmbeddingVector(vec) {
+				i.vectors = map[string][]float64{}
+				i.semanticError = "embedding endpoint returned invalid vector"
+				return
+			}
+			i.vectors[items[idx].name] = vec
+		}
+		i.cacheHits = 0
+		i.cacheMisses = len(items)
+	}
+
+	i.semanticOK = true
+	i.embeddingID = embID
+
+	if cache != nil {
+		toSave := make(map[string][]float64, len(items))
+		for _, it := range items {
+			if vec, ok := i.vectors[it.name]; ok {
+				toSave[it.hash] = vec
+			}
+		}
+		if err := cache.Save(embID, toSave); err != nil {
+			i.cacheError = err.Error()
+		}
+	}
+}
+
+func skillEmbeddingHash(s catalog.Skill, embedText string) string {
+	if s.Fingerprint != "" {
+		return strings.ToLower(s.Fingerprint)
+	}
+	sum := sha256.Sum256([]byte(embedText))
+	return hex.EncodeToString(sum[:])
+}
+
+func validEmbeddingVector(vec []float64) bool {
+	if len(vec) == 0 {
+		return false
+	}
+	for _, v := range vec {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return false
+		}
+	}
+	return true
 }
 
 func buildDoc(s catalog.Skill) doc {
@@ -566,6 +710,9 @@ func round(v float64) float64 { return math.Round(v*10000) / 10000 }
 func (i *Index) SemanticEnabled() bool { return i.semanticOK }
 func (i *Index) EmbeddingID() string   { return i.embeddingID }
 func (i *Index) SemanticError() string { return i.semanticError }
+func (i *Index) CacheHits() int        { return i.cacheHits }
+func (i *Index) CacheMisses() int      { return i.cacheMisses }
+func (i *Index) CacheError() string    { return i.cacheError }
 
 func (c queryConcept) effectiveTerms() []queryTerm {
 	if len(c.qterms) > 0 {

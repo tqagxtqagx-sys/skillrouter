@@ -1032,3 +1032,178 @@ func TestInstallSkillCompactWireDeduplicationAndRenamePreservation(t *testing.T)
 		t.Fatalf("expected rename metadata preserved, got: %s", renRaw)
 	}
 }
+
+func TestInstallSkillPreviewFilesScriptWarningAndLocalSkillMD(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+
+	// Start with a brand-new empty library directory (no prior skillctl init).
+	emptyLib := filepath.Join(tmp, "EmptyLib")
+	if err := os.MkdirAll(emptyLib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	engine, err := NewEngine([]string{emptyLib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	marker := filepath.Join(tmp, "never-executed")
+	src := filepath.Join(tmp, "incoming", "scripted-skill")
+	writeTestSkill(t, src, "scripted-skill", "Skill with helper script", "# Scripted Skill")
+	if err := os.MkdirAll(filepath.Join(src, "references"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(src, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "references", "guide.md"), []byte("# Guide\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "scripts", "run.sh"), []byte("#!/usr/bin/env sh\ntouch "+marker+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origSkillMD, err := os.ReadFile(filepath.Join(src, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	session, cleanup := connectInMemoryMCP(t, engine)
+	defer cleanup()
+
+	// 1. Default dry_run preview accepting local SKILL.md path directly + custom name shows files & script warning.
+	prevRaw, prevObj := callToolRawJSON(t, session, "install_skill", map[string]any{
+		"source": filepath.Join(src, "SKILL.md"),
+		"name":   "my-scripted-skill",
+	})
+	if prevObj["dry_run"] != true || prevObj["status"] != "dry-run" {
+		t.Fatalf("expected dry-run preview, got: %s", prevRaw)
+	}
+	prevEntry := prevObj["installed"].([]any)[0].(map[string]any)
+	if prevEntry["name"] != "my-scripted-skill" || prevEntry["original_name"] != "scripted-skill" {
+		t.Fatalf("expected custom name preview, got: %s", prevRaw)
+	}
+	filesAny, ok := prevEntry["files"].([]any)
+	if !ok || len(filesAny) != 3 {
+		t.Fatalf("expected 3 preview files, got: %s", prevRaw)
+	}
+	scriptsAny, ok := prevEntry["executable_scripts"].([]any)
+	if !ok || len(scriptsAny) != 1 || scriptsAny[0] != "scripts/run.sh" {
+		t.Fatalf("expected executable_scripts warning on preview, got: %s", prevRaw)
+	}
+	if warn, _ := prevEntry["warning"].(string); !strings.Contains(warn, "executable script") {
+		t.Fatalf("expected calm executable script warning, got: %s", prevRaw)
+	}
+	if _, err := os.Stat(filepath.Join(emptyLib, "my-scripted-skill")); !os.IsNotExist(err) {
+		t.Fatal("dry-run preview must not copy files into empty library")
+	}
+
+	// 2. Apply into the empty library folder -> copies, syncs metadata, reloads index, keeps original untouched.
+	appRaw, appObj := callToolRawJSON(t, session, "install_skill", map[string]any{
+		"source":  filepath.Join(src, "SKILL.md"),
+		"name":    "my-scripted-skill",
+		"dry_run": false,
+	})
+	if appObj["status"] != "ok" || appObj["reloaded"] != true {
+		t.Fatalf("expected successful apply and reload, got: %s", appRaw)
+	}
+	appEntry := appObj["installed"].([]any)[0].(map[string]any)
+	if _, hasFiles := appEntry["files"]; hasFiles {
+		t.Fatalf("expected files list omitted on apply response to save tokens, got: %s", appRaw)
+	}
+	if scriptsApply, ok := appEntry["executable_scripts"].([]any); !ok || len(scriptsApply) != 1 {
+		t.Fatalf("expected executable_scripts still surfaced on apply, got: %s", appRaw)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatal("executable script inside pulled skill must never execute")
+	}
+	// Original SKILL.md was never modified (frontmatter rewrite happened only in copied destination).
+	afterOrigSkillMD, err := os.ReadFile(filepath.Join(src, "SKILL.md"))
+	if err != nil || string(afterOrigSkillMD) != string(origSkillMD) {
+		t.Fatalf("original SKILL.md was modified: got %q want %q", string(afterOrigSkillMD), string(origSkillMD))
+	}
+	// Immediately readable via MCP and passes strict doctor on the formerly empty folder.
+	_, readObj := callToolRawJSON(t, session, "read_skill", map[string]any{"name": "my-scripted-skill"})
+	if !strings.Contains(readObj["instructions"].(string), "Scripted Skill") {
+		t.Fatalf("expected pulled skill readable immediately, got %+v", readObj)
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", emptyLib, "doctor", "--strict")
+}
+
+func TestInstallSkillPullFromAgentsPreservesOriginals(t *testing.T) {
+	cmdPrefix := testSkillctlCmd(t)
+	tmp := t.TempDir()
+	fakeHome := filepath.Join(tmp, "home")
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("SKILLCTL_STATE_DIR", filepath.Join(tmp, "state"))
+
+	claudeDir := filepath.Join(fakeHome, ".claude", "skills")
+	codexDir := filepath.Join(fakeHome, ".codex", "skills")
+	writeTestSkill(t, filepath.Join(claudeDir, "agent-alpha"), "agent-alpha", "Alpha agent skill", "# Alpha")
+	if err := os.WriteFile(filepath.Join(claudeDir, "agent-alpha", "helper.py"), []byte("print('hi')\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestSkill(t, filepath.Join(codexDir, "agent-beta"), "agent-beta", "Beta agent skill", "# Beta")
+	writeTestSkill(t, filepath.Join(codexDir, ".system", "sys-only"), "sys-only", "System skill", "# Sys")
+	writeTestSkill(t, filepath.Join(claudeDir, "find-skills"), "find-skills", "Bootstrap", "# Find")
+
+	lib := filepath.Join(tmp, "CentralLib")
+	if err := os.MkdirAll(lib, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	engine, err := NewEngine([]string{lib}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetSkillctlCommand(cmdPrefix)
+
+	session, cleanup := connectInMemoryMCP(t, engine)
+	defer cleanup()
+
+	// Reject combining source='agents' with custom name.
+	if _, _, err := engine.installSkill(context.Background(), nil, installSkillInput{Source: "agents", Name: "bad"}); err == nil {
+		t.Fatal("expected error when passing custom name with source='agents'")
+	}
+
+	// 1. Preview from native agent folders (default dry_run=true).
+	prevRaw, prevObj := callToolRawJSON(t, session, "install_skill", map[string]any{"source": "agents"})
+	prevList := prevObj["installed"].([]any)
+	if len(prevList) != 2 {
+		t.Fatalf("expected 2 skills previewed from agents, got: %s", prevRaw)
+	}
+	foundScriptWarn := false
+	for _, rawItem := range prevList {
+		item := rawItem.(map[string]any)
+		if item["name"] == "agent-alpha" {
+			if warn, _ := item["warning"].(string); strings.Contains(warn, "helper.py") {
+				foundScriptWarn = true
+			}
+		}
+	}
+	if !foundScriptWarn {
+		t.Fatalf("expected helper.py script warning in agents preview, got: %s", prevRaw)
+	}
+
+	// 2. Apply copy-only pull from agents -> copies both, keeps all originals untouched, skips .system & find-skills.
+	appRaw, appObj := callToolRawJSON(t, session, "install_skill", map[string]any{"source": "agents", "dry_run": false})
+	if appObj["status"] != "ok" || appObj["reloaded"] != true || len(appObj["installed"].([]any)) != 2 {
+		t.Fatalf("expected 2 skills pulled from agents, got: %s", appRaw)
+	}
+	// Originals MUST remain untouched in agent folders!
+	if _, err := os.Stat(filepath.Join(claudeDir, "agent-alpha", "SKILL.md")); err != nil {
+		t.Fatal("original agent-alpha was modified or removed")
+	}
+	if _, err := os.Stat(filepath.Join(codexDir, "agent-beta", "SKILL.md")); err != nil {
+		t.Fatal("original agent-beta was modified or removed")
+	}
+	if _, err := os.Stat(filepath.Join(lib, "sys-only")); !os.IsNotExist(err) {
+		t.Fatal(".system skill must not be pulled")
+	}
+	if _, err := os.Stat(filepath.Join(lib, "find-skills")); !os.IsNotExist(err) {
+		t.Fatal("find-skills bootstrap skill must not be pulled")
+	}
+	runTestSkillctl(t, cmdPrefix, "--root", lib, "doctor", "--strict")
+}

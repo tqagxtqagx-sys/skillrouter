@@ -1745,6 +1745,89 @@ def ignore_junk(_dir: str, names: list[str]) -> list[str]:
     ]
 
 
+EXECUTABLE_SCRIPT_EXTENSIONS = frozenset(
+    {
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".ksh",
+        ".csh",
+        ".fish",
+        ".py",
+        ".rb",
+        ".pl",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".command",
+    }
+)
+PREVIEW_MAX_FILES = 50
+
+
+def _file_has_shebang(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def inspect_skill_dir(src_dir: Path, max_files: int = PREVIEW_MAX_FILES) -> dict[str, Any]:
+    """List files inside a validated skill directory and detect any executable scripts."""
+    files_all: list[str] = []
+    exec_scripts: list[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(src_dir):
+        dirnames[:] = sorted(d for d in dirnames if not is_ignored_directory(d))
+        dpath = Path(dirpath)
+        for fn in sorted(filenames):
+            if fn in IGNORE_FILES or fn.endswith((".pyc", ".pyo")):
+                continue
+            fpath = dpath / fn
+            rel = fpath.relative_to(src_dir).as_posix()
+            files_all.append(rel)
+            if fpath.is_symlink() or not fpath.is_file():
+                continue
+            is_script = fpath.suffix.lower() in EXECUTABLE_SCRIPT_EXTENSIONS
+            if not is_script:
+                try:
+                    st = fpath.stat()
+                    if (st.st_mode & 0o111) != 0:
+                        is_script = True
+                except OSError:
+                    pass
+            if not is_script and _file_has_shebang(fpath):
+                is_script = True
+            if is_script:
+                exec_scripts.append(rel)
+
+    files_all.sort()
+    exec_scripts.sort()
+
+    warning: str | None = None
+    if exec_scripts:
+        shown = ", ".join(exec_scripts[:10])
+        if len(exec_scripts) > 10:
+            shown += f" (+{len(exec_scripts) - 10} more)"
+        warning = (
+            f"contains {len(exec_scripts)} executable script(s): {shown} "
+            "(stored as data; never auto-executed; review before running)"
+        )
+
+    return {
+        "files": files_all[:max_files],
+        "file_count": len(files_all),
+        "files_truncated": len(files_all) > max_files,
+        "executable_scripts": exec_scripts,
+        "warning": warning,
+    }
+
+
 def validate_candidate_skill_dir(src_dir: Path, allow_large_files: bool = False) -> tuple[str, str]:
     smd = src_dir / "SKILL.md"
     if smd.is_symlink():
@@ -1898,7 +1981,20 @@ def cmd_add(args: argparse.Namespace) -> int:
 
     try:
         if local_path.exists():
-            search_root = local_path.resolve()
+            if local_path.is_symlink():
+                print(f"error: symlinked local source path is not allowed: {args.source}", file=sys.stderr)
+                return 1
+            if local_path.is_file():
+                if local_path.name.lower() != "skill.md":
+                    print(f"error: local source must be a skill directory or SKILL.md file: {args.source}", file=sys.stderr)
+                    return 1
+                parent_dir = local_path.parent
+                if parent_dir.is_symlink():
+                    print(f"error: symlinked local skill directory is not allowed: {parent_dir}", file=sys.stderr)
+                    return 1
+                search_root = parent_dir.resolve()
+            else:
+                search_root = local_path.resolve()
             skill_hint = None
         else:
             source_type = "github"
@@ -2078,6 +2174,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         overrides: dict[str, dict[str, Any]] = {}
         installed_items: list[dict[str, Any]] = []
         for effective_name, fm_name, target_folder, sdir, rewrite_to, renamed in install_plan:
+            meta_preview = inspect_skill_dir(sdir)
             dest = install_skill_dir(
                 sdir,
                 root=root,
@@ -2086,19 +2183,32 @@ def cmd_add(args: argparse.Namespace) -> int:
                 dry_run=args.dry_run,
                 rewrite_frontmatter_name=rewrite_to,
             )
-            installed_items.append(
-                {
-                    "name": effective_name,
-                    "original_name": fm_name,
-                    "folder": target_folder,
-                    "target_path": str(dest),
-                    "renamed": renamed,
-                }
-            )
+            entry_obj: dict[str, Any] = {
+                "name": effective_name,
+                "original_name": fm_name,
+                "folder": target_folder,
+                "target_path": str(dest),
+                "renamed": renamed,
+                "files": meta_preview["files"],
+                "file_count": meta_preview["file_count"],
+            }
+            if meta_preview["files_truncated"]:
+                entry_obj["files_truncated"] = True
+            if meta_preview["executable_scripts"]:
+                entry_obj["executable_scripts"] = meta_preview["executable_scripts"]
+                entry_obj["warning"] = meta_preview["warning"]
+            installed_items.append(entry_obj)
             if not json_out:
                 prefix = "[dry-run] would install" if args.dry_run else "installed"
                 rename_note = f" (renamed from {fm_name})" if renamed else ""
                 print(f"{prefix}: {target_folder} -> {dest}{rename_note}")
+                if args.dry_run:
+                    shown_files = ", ".join(meta_preview["files"][:10])
+                    if meta_preview["file_count"] > 10:
+                        shown_files += f" (+{meta_preview['file_count'] - 10} more)"
+                    print(f"  files ({meta_preview['file_count']}): {shown_files}")
+                if meta_preview["warning"]:
+                    print(f"  warning: {meta_preview['warning']}")
 
             rel_subpath = subpath
             if repo_dir is not None:
@@ -2107,7 +2217,7 @@ def cmd_add(args: argparse.Namespace) -> int:
 
             overrides[effective_name] = {
                 "source_type": source_type,
-                "source": str(local_path.resolve()) if source_type == "local" else args.source,
+                "source": str(search_root) if source_type == "local" else args.source,
                 "repo_url": clone_url,
                 "branch": branch,
                 "subpath": rel_subpath,
@@ -2116,6 +2226,10 @@ def cmd_add(args: argparse.Namespace) -> int:
             }
 
         if not args.dry_run and install_plan:
+            root.mkdir(parents=True, exist_ok=True)
+            gitignore_path = root / ".gitignore"
+            if not gitignore_path.is_file():
+                atomic_write_text(gitignore_path, LIBRARY_GITIGNORE_TEMPLATE)
             sync_metadata_files(root, overrides=overrides, take_backup=False)
 
         if not json_out:
@@ -2133,6 +2247,8 @@ def cmd_add(args: argparse.Namespace) -> int:
                     {
                         "status": status,
                         "dry_run": bool(args.dry_run),
+                        "source_kind": source_type,
+                        "originals_modified": False,
                         "on_conflict": on_conflict,
                         "library_root": str(root),
                         "installed": installed_items,
@@ -4464,6 +4580,7 @@ def plan_migration(
                         }
                     )
                 else:
+                    src_preview = inspect_skill_dir(it.path)
                     conflicts_list.append(
                         {
                             "name": name,
@@ -4475,6 +4592,11 @@ def plan_migration(
                                     "path": str(it.path),
                                     "source_root": str(it.source_root),
                                     "sha256": it.sha256,
+                                    "files": src_preview["files"],
+                                    "file_count": src_preview["file_count"],
+                                    "files_truncated": src_preview["files_truncated"],
+                                    "executable_scripts": src_preview["executable_scripts"],
+                                    "warning": src_preview["warning"],
                                 }
                             ],
                         }
@@ -4484,20 +4606,28 @@ def plan_migration(
         # Skill name not yet in library
         target_path = lib_root / target_folder
         if target_path.exists():
+            conflict_sources = []
+            for it in items:
+                src_preview = inspect_skill_dir(it.path)
+                conflict_sources.append(
+                    {
+                        "path": str(it.path),
+                        "source_root": str(it.source_root),
+                        "sha256": it.sha256,
+                        "files": src_preview["files"],
+                        "file_count": src_preview["file_count"],
+                        "files_truncated": src_preview["files_truncated"],
+                        "executable_scripts": src_preview["executable_scripts"],
+                        "warning": src_preview["warning"],
+                    }
+                )
             conflicts_list.append(
                 {
                     "name": name,
                     "kind": "folder_collision",
                     "library_path": str(target_path),
                     "library_sha256": compute_dir_sha256(target_path) if target_path.is_dir() else None,
-                    "sources": [
-                        {
-                            "path": str(it.path),
-                            "source_root": str(it.source_root),
-                            "sha256": it.sha256,
-                        }
-                        for it in items
-                    ],
+                    "sources": conflict_sources,
                 }
             )
             continue
@@ -4505,6 +4635,7 @@ def plan_migration(
         distinct_hashes = list(dict.fromkeys(it.sha256 for it in items))
         if len(distinct_hashes) == 1:
             primary = items[0]
+            prim_preview = inspect_skill_dir(primary.path)
             unique_list.append(
                 {
                     "name": name,
@@ -4513,6 +4644,11 @@ def plan_migration(
                     "target_folder": target_folder,
                     "target_path": str(target_path),
                     "sha256": primary.sha256,
+                    "files": prim_preview["files"],
+                    "file_count": prim_preview["file_count"],
+                    "files_truncated": prim_preview["files_truncated"],
+                    "executable_scripts": prim_preview["executable_scripts"],
+                    "warning": prim_preview["warning"],
                 }
             )
             for dup in items[1:]:
@@ -4527,20 +4663,28 @@ def plan_migration(
                     }
                 )
         else:
+            conflict_sources = []
+            for it in items:
+                src_preview = inspect_skill_dir(it.path)
+                conflict_sources.append(
+                    {
+                        "path": str(it.path),
+                        "source_root": str(it.source_root),
+                        "sha256": it.sha256,
+                        "files": src_preview["files"],
+                        "file_count": src_preview["file_count"],
+                        "files_truncated": src_preview["files_truncated"],
+                        "executable_scripts": src_preview["executable_scripts"],
+                        "warning": src_preview["warning"],
+                    }
+                )
             conflicts_list.append(
                 {
                     "name": name,
                     "kind": "source_vs_source",
                     "library_path": None,
                     "library_sha256": None,
-                    "sources": [
-                        {
-                            "path": str(it.path),
-                            "source_root": str(it.source_root),
-                            "sha256": it.sha256,
-                        }
-                        for it in items
-                    ],
+                    "sources": conflict_sources,
                 }
             )
 
@@ -5534,11 +5678,19 @@ def cmd_connect(args: argparse.Namespace) -> int:
     return 1 if errors else 0
 
 
-def _print_migration_report(report: dict[str, Any], *, prune_migrated: bool, on_conflict: str) -> None:
+def _print_migration_report(
+    report: dict[str, Any],
+    *,
+    prune_migrated: bool,
+    on_conflict: str,
+    keep_originals: bool = False,
+) -> None:
     mode_label = "DRY-RUN" if report["mode"] == "dry-run" else "APPLIED"
     print(f"SkillRouter Migration [{mode_label}]")
     print(f"  Library root:      {report['library_root']}")
     print(f"  Conflict policy:   {on_conflict}")
+    if keep_originals:
+        print("  Originals:         kept untouched (copy-only mode)")
     if report["scanned_sources"]:
         print(f"  Scanned sources ({len(report['scanned_sources'])}):")
         for src in report["scanned_sources"]:
@@ -5565,17 +5717,29 @@ def _print_migration_report(report: dict[str, Any], *, prune_migrated: bool, on_
     print(f"  Unique skills ({len(unique)}):")
     if unique:
         verb = "would copy" if report["mode"] == "dry-run" else "copied"
-        if prune_migrated:
+        if prune_migrated and not keep_originals:
             verb += " + archive/remove legacy copy"
         for item in unique:
             print(f"    - {item['name']}: {verb} {item['source_path']} -> {item['target_path']} (sha256={item['sha256'][:12]})")
+            files = item.get("files") or []
+            if report["mode"] == "dry-run" and files:
+                file_count = item.get("file_count", len(files))
+                shown_files = ", ".join(files[:10])
+                if file_count > 10:
+                    shown_files += f" (+{file_count - 10} more)"
+                print(f"        files ({file_count}): {shown_files}")
+            if item.get("warning"):
+                print(f"        warning: {item['warning']}")
     else:
         print("    (none)")
 
     dups = report["identical_duplicates"]
     print(f"  Identical duplicates ({len(dups)}):")
     if dups:
-        verb = "would archive (.tar.gz) & remove" if report["mode"] == "dry-run" else "archived (.tar.gz) & removed"
+        if keep_originals:
+            verb = "already in library (original kept untouched)"
+        else:
+            verb = "would archive (.tar.gz) & remove" if report["mode"] == "dry-run" else "archived (.tar.gz) & removed"
         for item in dups:
             print(f"    - {item['name']}: {verb} {item['source_path']} (matches {item['library_path']}, sha256={item['sha256'][:12]})")
     else:
@@ -5591,6 +5755,8 @@ def _print_migration_report(report: dict[str, Any], *, prune_migrated: bool, on_
                 print(f"        library: {item['library_path']} (sha256={lib_sha})")
             for idx, src in enumerate(item["sources"], start=1):
                 print(f"        source#{idx}: {src['path']} (sha256={src['sha256'][:12]})")
+                if src.get("warning"):
+                    print(f"          warning: {src['warning']}")
         if report["mode"] == "dry-run" or on_conflict == "skip":
             print("    Resolution: pass --on-conflict keep-both (save disambiguated copy) or --on-conflict ask (interactive).")
     else:
@@ -5704,6 +5870,9 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     is_apply = bool(args.apply)
     on_conflict = args.on_conflict
     prune_migrated = bool(args.prune_migrated)
+    keep_originals = bool(getattr(args, "keep_originals", False))
+    if keep_originals:
+        prune_migrated = False
 
     if args.source:
         source_roots = [Path(s).expanduser() for s in args.source]
@@ -5727,11 +5896,16 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     }
 
     if not is_apply:
-        report = {"mode": "dry-run", **plan, "actions_taken": actions_taken}
+        report = {"mode": "dry-run", "keep_originals": keep_originals, **plan, "actions_taken": actions_taken}
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False))
         else:
-            _print_migration_report(report, prune_migrated=prune_migrated, on_conflict=on_conflict)
+            _print_migration_report(
+                report,
+                prune_migrated=prune_migrated,
+                on_conflict=on_conflict,
+                keep_originals=keep_originals,
+            )
         return 0
 
     # --apply mode
@@ -5880,26 +6054,28 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             )
 
     # 3. Verify identical duplicates against library, pack into verified .tar.gz archive, THEN remove legacy copies
+    #    (skipped entirely when keep_originals=True so originals are never modified or removed)
     removals_queue: list[dict[str, Any]] = []
-    for dup in list(plan["identical_duplicates"]) + verified_unique_for_prune:
-        src_path = Path(dup["source_path"])
-        src_root = Path(dup["source_root"])
-        lib_path = Path(dup["library_path"])
-        if not src_path.is_dir() or src_path.is_symlink():
-            continue
-        if _has_system_path_component(src_path):
-            continue
-        if src_path.resolve() == src_root.resolve() or src_path.resolve() == lib_root:
-            continue
-        if src_path.resolve().is_relative_to(lib_root):
-            continue
-        if not lib_path.is_dir():
-            continue
-        if compute_dir_sha256(lib_path) != dup["sha256"]:
-            continue
-        if compute_dir_sha256(src_path) != dup["sha256"]:
-            continue
-        removals_queue.append(dup)
+    if not keep_originals:
+        for dup in list(plan["identical_duplicates"]) + verified_unique_for_prune:
+            src_path = Path(dup["source_path"])
+            src_root = Path(dup["source_root"])
+            lib_path = Path(dup["library_path"])
+            if not src_path.is_dir() or src_path.is_symlink():
+                continue
+            if _has_system_path_component(src_path):
+                continue
+            if src_path.resolve() == src_root.resolve() or src_path.resolve() == lib_root:
+                continue
+            if src_path.resolve().is_relative_to(lib_root):
+                continue
+            if not lib_path.is_dir():
+                continue
+            if compute_dir_sha256(lib_path) != dup["sha256"]:
+                continue
+            if compute_dir_sha256(src_path) != dup["sha256"]:
+                continue
+            removals_queue.append(dup)
 
     if removals_queue:
         archive_dir = state_archive_root(args.archive_dir)
@@ -5921,11 +6097,214 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     # 4. Sync lockfile, INVENTORY.md, and ROUTING.md atomically
     sync_metadata_files(lib_root, overrides=overrides, take_backup=False)
 
-    report = {"mode": "apply", **plan, "actions_taken": actions_taken}
+    report = {"mode": "apply", "keep_originals": keep_originals, **plan, "actions_taken": actions_taken}
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
-        _print_migration_report(report, prune_migrated=prune_migrated, on_conflict=on_conflict)
+        _print_migration_report(
+            report,
+            prune_migrated=prune_migrated,
+            on_conflict=on_conflict,
+            keep_originals=keep_originals,
+        )
+    return 0
+
+
+def _print_pull_report(report: dict[str, Any]) -> None:
+    mode_label = "DRY-RUN" if report["dry_run"] else "APPLIED"
+    print(f"SkillRouter Pull [{mode_label}]")
+    print(f"  Source kind:       {report['source_kind']}")
+    print(f"  Library root:      {report['library_root']}")
+    print(f"  Conflict policy:   {report['on_conflict']}")
+    print("  Originals:         never modified or removed")
+    installed = report.get("installed") or []
+    skipped = report.get("skipped") or []
+    verb = "would copy" if report["dry_run"] else "copied"
+    print(f"  Skills ({len(installed)} {verb}):")
+    if installed:
+        for item in installed:
+            rename_note = f" (renamed from {item['original_name']})" if item.get("renamed") else ""
+            print(f"    - {item['name']}{rename_note} -> {item.get('target_path') or item['name']}")
+            files = item.get("files") or []
+            if report["dry_run"] and files:
+                fc = item.get("file_count", len(files))
+                shown = ", ".join(files[:10])
+                if fc > 10:
+                    shown += f" (+{fc - 10} more)"
+                print(f"        files ({fc}): {shown}")
+            if item.get("warning"):
+                print(f"        warning: {item['warning']}")
+    else:
+        print("    (none)")
+    if skipped:
+        print(f"  Skipped ({len(skipped)}):")
+        for sk in skipped:
+            print(f"    - {sk['name']}: {sk['reason']}")
+    if report["dry_run"]:
+        print("  Dry-run complete: 0 files modified. Re-run with --apply to copy.")
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    """Unified non-destructive skill pulling from agent folders, GitHub URLs, or local folders."""
+    lib_root = Path(args.library or args.pull_root or args.root).expanduser().resolve()
+    raw_source = (args.target or "").strip()
+    is_apply = bool(args.apply)
+    on_conflict = args.on_conflict
+    json_out = bool(args.json)
+
+    is_agents = (not raw_source) or raw_source.lower() == "agents"
+    if not is_agents:
+        add_ns = argparse.Namespace(
+            root=str(lib_root),
+            source=raw_source,
+            skill=list(args.skill or []),
+            all=bool(args.all),
+            name=args.name,
+            rewrite_name=bool(args.name),
+            on_conflict=on_conflict,
+            force=False,
+            allow_collision=False,
+            allow_large_files=bool(args.allow_large_files),
+            list=False,
+            dry_run=not is_apply,
+            json=json_out,
+        )
+        return cmd_add(add_ns)
+
+    if args.name:
+        print("error: --name cannot be combined with pulling from agent folders", file=sys.stderr)
+        return 2
+
+    source_roots = [Path(s).expanduser() for s in args.source] if args.source else default_migrate_sources()
+    plan = plan_migration(
+        lib_root,
+        source_roots,
+        allow_large_files=bool(args.allow_large_files),
+        include_bootstrap=bool(args.include_bootstrap),
+    )
+
+    existing_records, _ = scan_library(lib_root) if lib_root.exists() else ([], [])
+    reserved_names: set[str] = {r.name for r in existing_records if r.valid}
+    reserved_folders: set[str] = {p.name for p in lib_root.iterdir()} if lib_root.exists() else set()
+
+    # Build unified installed & skipped plan without modifying or deleting any originals
+    installed_items: list[dict[str, Any]] = []
+    skipped_items: list[dict[str, str]] = []
+    copy_ops: list[tuple[str, str, Path, Path, bool]] = []  # (effective_name, orig_name, src_dir, dest, is_variant)
+
+    for item in plan["unique"]:
+        src_dir = Path(item["source_path"])
+        dest = lib_root / item["target_folder"]
+        reserved_names.add(item["name"])
+        reserved_folders.add(item["target_folder"])
+        copy_ops.append((item["name"], item["name"], src_dir, dest, False))
+        entry: dict[str, Any] = {
+            "name": item["name"],
+            "original_name": item["name"],
+            "folder": item["target_folder"],
+            "target_path": str(dest),
+            "renamed": False,
+            "files": item.get("files") or [],
+            "file_count": item.get("file_count", 0),
+        }
+        if item.get("files_truncated"):
+            entry["files_truncated"] = True
+        if item.get("executable_scripts"):
+            entry["executable_scripts"] = item["executable_scripts"]
+            entry["warning"] = item.get("warning")
+        installed_items.append(entry)
+
+    for dup in plan["identical_duplicates"]:
+        if dup.get("reason") == "identical_to_library":
+            skipped_items.append(
+                {
+                    "name": dup["name"],
+                    "reason": "already exists with identical content in library (original kept)",
+                }
+            )
+
+    for conflict in plan["conflicts"]:
+        cname = conflict["name"]
+        sources = conflict["sources"]
+        if on_conflict == "skip":
+            skipped_items.append(
+                {
+                    "name": cname,
+                    "reason": f"conflict ({conflict['kind']}): skipped without overwriting",
+                }
+            )
+            continue
+        # on_conflict == "rename": preserve each distinct conflicting variant under a disambiguated name
+        seen_hashes: set[str] = set()
+        for src in sources:
+            if src["sha256"] in seen_hashes:
+                continue
+            seen_hashes.add(src["sha256"])
+            src_dir = Path(src["path"])
+            src_root = Path(src["source_root"])
+            variant_name = _allocate_variant_name(cname, src_root, lib_root, reserved_names, reserved_folders)
+            dest = lib_root / safe_target_name(variant_name)
+            copy_ops.append((variant_name, cname, src_dir, dest, True))
+            entry = {
+                "name": variant_name,
+                "original_name": cname,
+                "folder": dest.name,
+                "target_path": str(dest),
+                "renamed": True,
+                "files": src.get("files") or [],
+                "file_count": src.get("file_count", 0),
+            }
+            if src.get("files_truncated"):
+                entry["files_truncated"] = True
+            if src.get("executable_scripts"):
+                entry["executable_scripts"] = src["executable_scripts"]
+                entry["warning"] = src.get("warning")
+            installed_items.append(entry)
+
+    if is_apply and copy_ops:
+        had_existing_lib = lib_root.exists()
+        lib_root.mkdir(parents=True, exist_ok=True)
+        gitignore_path = lib_root / ".gitignore"
+        if not gitignore_path.is_file():
+            atomic_write_text(gitignore_path, LIBRARY_GITIGNORE_TEMPLATE)
+        if had_existing_lib:
+            create_backup_snapshot(lib_root, "pull")
+
+        overrides: dict[str, dict[str, Any]] = {}
+        for eff_name, _orig_name, src_dir, dest, is_variant in copy_ops:
+            if is_variant:
+                _install_variant_copy(src_dir, lib_root, eff_name)
+                overrides[eff_name] = _build_migrated_lock_override(
+                    src_dir, default_source_type="migrated-conflict-copy"
+                )
+            else:
+                stage_and_swap_skill_dir(src_dir, dest)
+                overrides[eff_name] = _build_migrated_lock_override(src_dir, default_source_type="migrated")
+        sync_metadata_files(lib_root, overrides=overrides, take_backup=False)
+
+    if not is_apply:
+        status = "dry-run"
+    elif installed_items:
+        status = "ok"
+    elif skipped_items:
+        status = "skipped"
+    else:
+        status = "ok"
+
+    report = {
+        "status": status,
+        "dry_run": not is_apply,
+        "source_kind": "agents",
+        "originals_modified": False,
+        "on_conflict": on_conflict,
+        "library_root": str(lib_root),
+        "installed": installed_items,
+        "skipped": skipped_items,
+    }
+    if json_out:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        _print_pull_report(report)
     return 0
 
 
@@ -5982,10 +6361,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="skip",
         help="How to handle same-name skills with different content (default: skip; never auto-deletes)",
     )
-    p_mig.add_argument(
+    mig_orig = p_mig.add_mutually_exclusive_group()
+    mig_orig.add_argument(
         "--prune-migrated",
         action="store_true",
         help="Also archive (.tar.gz) and remove legacy source copies of newly migrated unique skills after SHA-256 verification",
+    )
+    mig_orig.add_argument(
+        "--keep-originals",
+        action="store_true",
+        help="Copy-only mode: keep all original files in native agent folders untouched (including identical duplicates)",
     )
     p_mig.add_argument(
         "--archive-dir",
@@ -6003,6 +6388,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mig.add_argument("--json", action="store_true", help="Output JSON report")
     p_mig.set_defaults(func=cmd_migrate)
+
+    # pull (unified copy-only flow across agent folders, GitHub URLs, and local folders)
+    p_pull = sub.add_parser(
+        "pull",
+        help="Unified non-destructive skill pull from agent folders, GitHub repo/tree/blob URLs, or local folders (dry-run by default)",
+    )
+    p_pull.add_argument(
+        "target",
+        nargs="?",
+        default=None,
+        help="Source to pull from: 'agents' (or omit) for native agent folders, GitHub URL/shorthand, or local skill directory/SKILL.md",
+    )
+    p_pull.add_argument("--library", help="Target SkillLibrary directory path (smart default: $SKILL_LIBRARY_ROOT or ~/SkillLibrary)")
+    p_pull.add_argument("--root", dest="pull_root", default=None, help="Alias for --library")
+    pull_mode = p_pull.add_mutually_exclusive_group()
+    pull_mode.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview skill names, files, and executable script warnings without modifying any files (default)",
+    )
+    pull_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Copy validated skills into the library and sync metadata (never modifies or deletes originals)",
+    )
+    p_pull.add_argument("--name", help="Optional custom skill name when pulling a single GitHub/local skill")
+    p_pull.add_argument("--skill", action="append", default=[], help="Specific skill name(s) to pull from a multi-skill source")
+    p_pull.add_argument("--all", action="store_true", help="Pull all skills found in a multi-skill GitHub/local source")
+    p_pull.add_argument(
+        "--source",
+        action="append",
+        default=[],
+        help="Custom native agent directory to scan when pulling from agents (repeatable)",
+    )
+    p_pull.add_argument(
+        "--on-conflict",
+        choices=["skip", "rename"],
+        default="skip",
+        help="Conflict policy when a skill already exists: skip (default) or rename (disambiguated copy)",
+    )
+    p_pull.add_argument("--include-bootstrap", action="store_true", help="Include 'find-skills' bootstrap skill when pulling from agents")
+    p_pull.add_argument("--allow-large-files", action="store_true", help="Allow pulling files larger than 25 MB")
+    p_pull.add_argument("--json", action="store_true", help="Output JSON report")
+    p_pull.set_defaults(func=cmd_pull)
 
     # backup-config
     p_bcfg = sub.add_parser("backup-config", help="Save a timestamped backup of an agent MCP configuration file")

@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-var Version = "0.7.1"
+var Version = "0.7.2"
 
 const defaultStatTTL = 2 * time.Second
 
@@ -213,18 +213,23 @@ type reindexOutput struct {
 }
 
 type installSkillInput struct {
-	Source     string `json:"source" jsonschema:"GitHub URL/shorthand or local skill dir"`
-	Name       string `json:"name,omitempty" jsonschema:"Custom skill name"`
+	Source     string `json:"source" jsonschema:"GitHub URL/shorthand, local dir/SKILL.md, or 'agents'"`
+	Name       string `json:"name,omitempty" jsonschema:"Custom skill name (single GitHub/local skill)"`
 	DryRun     *bool  `json:"dry_run,omitempty" jsonschema:"Preview only (default true; false writes)"`
 	OnConflict string `json:"on_conflict,omitempty" jsonschema:"'skip' (default) or 'rename'"`
 }
 
 type installedSkillEntry struct {
-	Name         string `json:"name"`
-	OriginalName string `json:"original_name,omitempty"`
-	Folder       string `json:"folder,omitempty"`
-	TargetPath   string `json:"target_path,omitempty"`
-	Renamed      bool   `json:"renamed,omitempty"`
+	Name              string   `json:"name"`
+	OriginalName      string   `json:"original_name,omitempty"`
+	Folder            string   `json:"folder,omitempty"`
+	TargetPath        string   `json:"target_path,omitempty"`
+	Renamed           bool     `json:"renamed,omitempty"`
+	Files             []string `json:"files,omitempty"`
+	FileCount         int      `json:"file_count,omitempty"`
+	FilesTruncated    bool     `json:"files_truncated,omitempty"`
+	ExecutableScripts []string `json:"executable_scripts,omitempty"`
+	Warning           string   `json:"warning,omitempty"`
 }
 
 type skippedSkillEntry struct {
@@ -341,7 +346,7 @@ func (e *Engine) MCPServer() *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "read_resource", Description: "Read bounded lines of a skill resource or list a resource dir."}, e.readResource)
 	mcp.AddTool(s, &mcp.Tool{Name: "health", Description: "Report catalogue health, search mode, drift, and update status."}, e.health)
 	mcp.AddTool(s, &mcp.Tool{Name: "reindex", Description: "Rescan skill roots and rebuild the index."}, e.reindex)
-	mcp.AddTool(s, &mcp.Tool{Name: "install_skill", Description: "Install a skill from GitHub/local dir into SkillLibrary (dry_run defaults to true; false after approval)."}, e.installSkill)
+	mcp.AddTool(s, &mcp.Tool{Name: "install_skill", Description: "Pull a skill from GitHub, local dir/SKILL.md, or 'agents' into SkillLibrary (dry_run defaults to true; false after approval; never edits originals)."}, e.installSkill)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "check_updates",
 		Description: "Read-only GitHub update check (omits up_to_date unless include_up_to_date=true).",
@@ -658,12 +663,25 @@ func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input
 	}
 
 	primaryRoot := e.roots[0]
-	args := []string{"--root", primaryRoot, "add", source, "--on-conflict", onConflict, "--json"}
-	if customName != "" {
-		args = append(args, "--name", customName, "--rewrite-name")
-	}
-	if dryRun {
-		args = append(args, "--dry-run")
+	var args []string
+	if source == "agents" {
+		if customName != "" {
+			return nil, installSkillOutput{}, fmt.Errorf("name cannot be set when source is 'agents'")
+		}
+		args = []string{"--root", primaryRoot, "pull", "agents", "--on-conflict", onConflict, "--json"}
+		if dryRun {
+			args = append(args, "--dry-run")
+		} else {
+			args = append(args, "--apply")
+		}
+	} else {
+		args = []string{"--root", primaryRoot, "add", source, "--on-conflict", onConflict, "--json"}
+		if customName != "" {
+			args = append(args, "--name", customName, "--rewrite-name")
+		}
+		if dryRun {
+			args = append(args, "--dry-run")
+		}
 	}
 
 	if ctx == nil {
@@ -692,7 +710,7 @@ func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input
 		return nil, installSkillOutput{}, err
 	}
 
-	installed := compactInstalledEntries(rep.Installed, rep.LibraryRoot)
+	installed := compactInstalledEntries(rep.Installed, rep.LibraryRoot, dryRun)
 	out := installSkillOutput{
 		Status:      rep.Status,
 		DryRun:      dryRun,
@@ -729,7 +747,7 @@ func (e *Engine) installSkill(ctx context.Context, _ *mcp.CallToolRequest, input
 	return nil, out, nil
 }
 
-func compactInstalledEntries(entries []installedSkillEntry, libraryRoot string) []installedSkillEntry {
+func compactInstalledEntries(entries []installedSkillEntry, libraryRoot string, dryRun bool) []installedSkillEntry {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -750,6 +768,15 @@ func compactInstalledEntries(entries []installedSkillEntry, libraryRoot string) 
 			if filepath.Clean(item.TargetPath) == expected {
 				item.TargetPath = ""
 			}
+		}
+		if dryRun {
+			if !item.FilesTruncated && item.FileCount == len(item.Files) {
+				item.FileCount = 0
+			}
+		} else {
+			item.Files = nil
+			item.FileCount = 0
+			item.FilesTruncated = false
 		}
 		out[i] = item
 	}

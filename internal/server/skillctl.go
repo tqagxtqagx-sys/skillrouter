@@ -274,6 +274,11 @@ func validateInstallSource(raw string) (string, bool, error) {
 		return "", false, errors.New("path traversal ('..') is not allowed in source")
 	}
 
+	// Unified keyword to collect skills from native agent folders (copy-only; originals untouched)
+	if lower == "agents" {
+		return "agents", false, nil
+	}
+
 	// Local path detection (absolute, ~/, ./, or existing path on disk)
 	expanded := src
 	if strings.HasPrefix(src, "~/") || src == "~" {
@@ -293,10 +298,22 @@ func validateInstallSource(raw string) (string, bool, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return "", false, errors.New("symlinked local source directory is not allowed")
 		}
+		targetDir := expanded
 		if !info.IsDir() {
-			return "", false, errors.New("local source must be a directory containing SKILL.md")
+			if !strings.EqualFold(filepath.Base(expanded), "SKILL.md") {
+				return "", false, errors.New("local source must be a directory containing SKILL.md or a SKILL.md file")
+			}
+			parent := filepath.Dir(expanded)
+			pinfo, perr := os.Lstat(parent)
+			if perr != nil {
+				return "", false, fmt.Errorf("stat parent directory of SKILL.md: %w", perr)
+			}
+			if pinfo.Mode()&os.ModeSymlink != 0 || !pinfo.IsDir() {
+				return "", false, errors.New("symlinked local source directory is not allowed")
+			}
+			targetDir = parent
 		}
-		absPath, err := filepath.Abs(expanded)
+		absPath, err := filepath.Abs(targetDir)
 		if err != nil {
 			return "", false, fmt.Errorf("resolve local source: %w", err)
 		}

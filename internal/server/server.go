@@ -20,7 +20,7 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
-var Version = "0.7.2"
+var Version = "0.8.0"
 
 const (
 	defaultStatTTL         = 2 * time.Second

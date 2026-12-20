@@ -18,7 +18,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "v0.7.2",
+    [string]$Version = "v0.8.0",
     [string]$InstallDir = "",
     [string]$Repo = "tqagxtqagx-sys/skillrouter",
     [string]$ReleaseBaseUrl = "",
@@ -37,14 +37,14 @@ try {
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
-    throw "A pinned release version (for example, v0.7.2) is required; refusing floating install."
+    throw "A pinned release version (for example, v0.8.0) is required; refusing floating install."
 }
 $TrimmedVersion = $Version.Trim()
 if ($TrimmedVersion.Equals("latest", [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Floating '-Version latest' is not allowed in install.ps1; specify a pinned release tag such as -Version v0.7.2."
+    throw "Floating '-Version latest' is not allowed in install.ps1; specify a pinned release tag such as -Version v0.8.0."
 }
 if ($TrimmedVersion -notmatch '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
-    throw "Invalid version format '$TrimmedVersion'. Expected a pinned semantic version tag such as v0.7.2."
+    throw "Invalid version format '$TrimmedVersion'. Expected a pinned semantic version tag such as v0.8.0."
 }
 $Tag = if ($TrimmedVersion.StartsWith("v")) { $TrimmedVersion } else { "v$TrimmedVersion" }
 

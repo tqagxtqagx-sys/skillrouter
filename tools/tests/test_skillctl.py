@@ -2503,10 +2503,10 @@ class SkillCtlUnitTests(unittest.TestCase):
         for kw in ("too many skills", "skill library", "token overhead"):
             self.assertIn(kw, desc_lower)
         self.assertIn("author: tqagxtqagx-sys", install_text)
-        self.assertIn('version: "0.7.2"', install_text)
+        self.assertIn('version: "0.8.0"', install_text)
         # Safe pinned release flow, 5 concise stages, calm wording (zero scanner false-alarm patterns)
         self.assertIn("releases/download/${RELEASE_TAG}", install_text)
-        self.assertIn('RELEASE_TAG="v0.7.2"', install_text)
+        self.assertIn('RELEASE_TAG="v0.8.0"', install_text)
         self.assertIn("checksums.txt", install_text)
         self.assertIn("doctor --strict", install_text)
         self.assertIn("## Failure & Rollback", install_text)
@@ -2547,7 +2547,7 @@ class SkillCtlUnitTests(unittest.TestCase):
         self.assertEqual(fm_find.get("name"), find_skill_dir.name)
         self.assertEqual(fm_find.get("license"), "MIT")
         self.assertIn("SkillRouter MCP server", fm_find.get("compatibility", ""))
-        self.assertIn('version: "0.7.2"', find_text)
+        self.assertIn('version: "0.8.0"', find_text)
         self.assertIn("Skip simple tasks first", find_text)
         self.assertIn("requires a configured **SkillRouter MCP server**", find_text)
         self.assertIn("install_skill", find_text)
@@ -2770,7 +2770,7 @@ class SkillCtlUnitTests(unittest.TestCase):
         raw_arch = os.uname().machine if hasattr(os, "uname") else "x86_64"
         arch_name = "arm64" if raw_arch in ("arm64", "aarch64") else "amd64"
         asset_name = f"skillrouter_{os_name}_{arch_name}.tar.gz"
-        release_tag = "v0.7.2"
+        release_tag = "v0.8.0"
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -2788,7 +2788,7 @@ class SkillCtlUnitTests(unittest.TestCase):
             stage = base / "stage"
             stage.mkdir()
             stub_bin = stage / "skillrouter"
-            stub_bin.write_text("#!/usr/bin/env sh\nif [ \"$1\" = \"--version\" ]; then echo 0.7.2; fi\n", encoding="utf-8")
+            stub_bin.write_text("#!/usr/bin/env sh\nif [ \"$1\" = \"--version\" ]; then echo 0.8.0; fi\n", encoding="utf-8")
             stub_bin.chmod(0o755)
             subprocess.run(
                 [
@@ -2864,7 +2864,7 @@ class SkillCtlUnitTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
-                self.assertIn("version 0.7.2", res.stdout)
+                self.assertIn("version 0.8.0", res.stdout)
 
                 # Clean up downloaded installer temp dir using rm -f + rmdir (no rm -rf)
                 (dl_tmp / "install.sh").unlink()

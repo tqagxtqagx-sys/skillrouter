@@ -659,9 +659,9 @@ SkillRouter builds zero-CGO static binaries (`CGO_ENABLED=0`) for macOS, Linux, 
 
 ```powershell
 # Download install.ps1 and checksums.txt from the pinned release tag, verify install.ps1's SHA-256, then run:
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.7.2
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.8.0
 # Optional: append %LOCALAPPDATA%\skillrouter\bin to User PATH only with explicit consent:
-# powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.7.2 -AddToPath
+# powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.8.0 -AddToPath
 
 & "$env:LOCALAPPDATA\skillrouter\bin\skillctl.cmd" init --library "$HOME\SkillLibrary"
 & "$env:LOCALAPPDATA\skillrouter\bin\skillctl.cmd" doctor --strict

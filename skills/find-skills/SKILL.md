@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires a configured SkillRouter MCP server exposing search_skills, read_skill, read_resource, and install_skill.
 metadata:
   author: tqagxtqagx-sys
-  version: "0.7.2"
+  version: "0.8.0"
 ---
 
 # Find Skills

@@ -58,11 +58,12 @@ cp "$HOME/.local/state/skillctl/external-configs/<backup>.bak" "<original-config
 
 ---
 
-## 3. Windows Manual Install (PowerShell)
+## 3. Windows Install (PowerShell)
 
-Windows users without POSIX `sh` can download `skillrouter_windows_amd64.zip` and `checksums.txt` from `https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.7.2`, verify the hash, and extract `skillrouter.exe` and `skillctl.py`:
+Windows users without POSIX `sh` can fetch `install.ps1` and `checksums.txt` from `https://github.com/tqagxtqagx-sys/skillrouter/releases/tag/v0.8.0`, verify the `install.ps1` hash, and install `skillrouter.exe`, `skillctl.pyz`, and `skillctl.cmd` into `%LOCALAPPDATA%\skillrouter\bin` (PATH stays unchanged by default unless `-AddToPath` is passed explicitly):
 
 ```powershell
-Get-FileHash .\skillrouter_windows_amd64.zip -Algorithm SHA256
-# Confirm the hash matches the skillrouter_windows_amd64.zip line in checksums.txt before extracting.
+Get-FileHash .\install.ps1 -Algorithm SHA256
+# Confirm the hash matches the install.ps1 line in checksums.txt, then invoke:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Version v0.8.0
 ```

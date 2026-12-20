@@ -4,12 +4,12 @@ Reference details for `install-skillrouter` covering failure recovery, Windows m
 
 ## 1. Failure & Rollback Procedures
 
-### Download or SHA-256 Verification Failure
+### Fetch or SHA-256 Verification Failure
 
-Clean up the temporary directory, report the network status or expected-versus-actual SHA-256 digest to the user, and do not execute the script:
+Clean up the temporary directory, report the network status or checksum failure to the user, and skip installation:
 
 ```bash
-rm -f "${TMP_DIR}/install.sh" "${TMP_DIR}/checksums.txt" && rmdir "${TMP_DIR}"
+rm -f "${TMP_DIR}/install.sh" "${TMP_DIR}/checksums.txt" "${TMP_DIR}/install.sha256" && rmdir "${TMP_DIR}"
 ```
 
 ### Installer Exit Error

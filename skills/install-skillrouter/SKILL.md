@@ -18,7 +18,7 @@ Set up SkillRouter and a single centralized skill library from any working direc
 - **Verify release checksums and confirm before installing:** Outside a local `skillrouter` checkout, fetch `install.sh` and `checksums.txt` from the pinned `v0.7.2` GitHub Release assets, verify the SHA-256 digest, show the digest and command to the user, and wait for explicit confirmation before running `sh`.
 - **Preview before copying or editing configs:** Use `--dry-run` before `--apply` for both skill pulling and MCP config updates.
 - **Keep originals and system folders untouched:** `skillctl pull` copies skills without modifying originals, and `.system`, `_system`, `builtin`, `builtins`, dot-directories, and symlinks are skipped automatically.
-- **Use expanded paths and backups:** `skillctl connect` backs up existing configs automatically under `~/.local/state/skillctl/external-configs/` and writes real expanded paths.
+- **Use expanded paths and backups:** `skillctl connect` backs up existing configs automatically under `$HOME/.local/state/skillctl/external-configs/` and writes real expanded paths.
 
 ---
 
@@ -38,7 +38,7 @@ export SKILL_LIBRARY_ROOT="${SKILL_LIBRARY_ROOT:-$HOME/SkillLibrary}"
 Check whether the current directory is already a local `skillrouter` repository (`[ -f ./install.sh ] && [ -f ./cmd/skillrouter/main.go ]`).
 
 - **Inside a local checkout:** Confirm with the user, then run `sh ./install.sh --version v0.7.2`.
-- **Outside a checkout (works from any empty folder):** Download `install.sh` and `checksums.txt` from the pinned `v0.7.2` release and verify SHA-256 first:
+- **Outside a checkout (works from any empty folder):** Fetch `install.sh` and `checksums.txt` from the pinned `v0.7.2` release and verify SHA-256 first:
 
 ```bash
 RELEASE_TAG="v0.7.2"
@@ -48,33 +48,28 @@ TMP_DIR="$(mktemp -d)"
 if ! curl -fsSL -o "${TMP_DIR}/install.sh" "${RELEASE_BASE}/install.sh" \
    || ! curl -fsSL -o "${TMP_DIR}/checksums.txt" "${RELEASE_BASE}/checksums.txt"; then
   rm -f "${TMP_DIR}/install.sh" "${TMP_DIR}/checksums.txt" && rmdir "${TMP_DIR}"
-  echo "Download failed for ${RELEASE_TAG} release assets; exiting without running." >&2
+  echo "Fetch failed for ${RELEASE_TAG} release assets; exiting." >&2
   exit 1
 fi
 
-EXPECTED_SHA="$(awk '$2 == "install.sh" || $2 == "*install.sh" { print tolower($1); exit }' "${TMP_DIR}/checksums.txt")"
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/install.sh" | awk '{print tolower($1)}')"
-else
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/install.sh" | awk '{print tolower($1)}')"
-fi
-
-if [ -z "${EXPECTED_SHA}" ] || [ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]; then
-  rm -f "${TMP_DIR}/install.sh" "${TMP_DIR}/checksums.txt" && rmdir "${TMP_DIR}"
-  echo "Checksum verification failed for install.sh; exiting without running." >&2
+grep -E '^[0-9a-fA-F]{64}[[:space:]]+\*?install\.sh$' "${TMP_DIR}/checksums.txt" > "${TMP_DIR}/install.sha256" || true
+if [ ! -s "${TMP_DIR}/install.sha256" ] \
+   || ! (cd "${TMP_DIR}" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c install.sha256; else shasum -a 256 -c install.sha256; fi); then
+  rm -f "${TMP_DIR}/install.sh" "${TMP_DIR}/checksums.txt" "${TMP_DIR}/install.sha256" && rmdir "${TMP_DIR}"
+  echo "Checksum verification failed for install.sh; exiting." >&2
   exit 1
 fi
-echo "Verified install.sh (${RELEASE_TAG}, sha256=${ACTUAL_SHA})"
+cat "${TMP_DIR}/install.sha256"
 ```
 
-Before running the installer, present the release tag (`v0.7.2`), verified SHA-256 digest, and exact command (`sh "${TMP_DIR}/install.sh" --version v0.7.2`) to the user and wait for explicit approval. If the user declines, remove the temporary files and exit cleanly.
+Before executing the installer, present the release tag (`v0.7.2`), verified SHA-256 line from `install.sha256`, and exact command (`sh "${TMP_DIR}/install.sh" --version v0.7.2`) to the user and wait for explicit approval. If the user declines, remove the temporary files and exit cleanly.
 
-After user approval, run the verified script and clean up the temporary directory:
+After user approval, execute the verified script and clean up the temporary directory:
 
 ```bash
 sh "${TMP_DIR}/install.sh" --version v0.7.2
 INSTALL_RC=$?
-rm -f "${TMP_DIR}/install.sh" "${TMP_DIR}/checksums.txt" && rmdir "${TMP_DIR}"
+rm -f "${TMP_DIR}/install.sh" "${TMP_DIR}/checksums.txt" "${TMP_DIR}/install.sha256" && rmdir "${TMP_DIR}"
 [ "${INSTALL_RC}" -eq 0 ] || exit "${INSTALL_RC}"
 
 "$HOME/.local/bin/skillrouter" --version
@@ -141,14 +136,14 @@ Run strict health and sync verification (works from any working directory):
 "$HOME/.local/bin/skillrouter" --version
 ```
 
-Summarize concisely for the user: installed paths (`~/.local/bin/skillrouter`, `~/.local/bin/skillctl`), version (`0.7.2`), SHA-256 verification status, library path and skill count, pulled skills and any script warnings, connected agents and backup paths, and `doctor --strict` result. Remind the user to reload MCP clients and call `health()`.
+Summarize concisely for the user: installed paths (`$HOME/.local/bin/skillrouter`, `$HOME/.local/bin/skillctl`), version (`0.7.2`), SHA-256 verification status, library path and skill count, pulled skills and any script warnings, connected agents and backup paths, and `doctor --strict` result. Remind the user to reload MCP clients and call `health()`.
 
 ---
 
 ## Failure & Rollback
 
-- **Download or checksum failure:** Remove `${TMP_DIR}/install.sh`, `${TMP_DIR}/checksums.txt`, and `${TMP_DIR}`, report the exact error, and do not run the script.
-- **Installer error:** Remove the temporary directory and report stderr/exit code; remove `~/.local/bin/skillrouter` and `~/.local/bin/skillctl` if cleaning up a partial binary install.
-- **Library or config rollback:** Restore library snapshots with `skillctl backups restore latest` or copy saved client configs back from `~/.local/state/skillctl/external-configs/`.
+- **Fetch or checksum failure:** Remove `${TMP_DIR}/install.sh`, `${TMP_DIR}/checksums.txt`, `${TMP_DIR}/install.sha256`, and `${TMP_DIR}`, report the exact error, and skip installation.
+- **Installer error:** Remove the temporary directory and report stderr/exit code; remove `$HOME/.local/bin/skillrouter` and `$HOME/.local/bin/skillctl` if cleaning up a partial binary install.
+- **Library or config rollback:** Restore library snapshots with `skillctl backups restore latest` or copy saved client configs back from `$HOME/.local/state/skillctl/external-configs/`.
 
 Detailed recovery steps, Windows PowerShell instructions, and `doctor --strict` fixes live in [references/rollback-and-recovery.md](references/rollback-and-recovery.md). For weekly read-only update checks, see [references/weekly-maintenance.md](references/weekly-maintenance.md).

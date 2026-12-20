@@ -710,7 +710,7 @@ def cmd_schedule_updates(args: argparse.Namespace) -> int:
             plist_xml = plistlib.dumps(plist_payload, fmt=plistlib.FMT_XML).decode("utf-8")
             atomic_write_text(plist_path, plist_xml)
 
-            uid_domain = f"gui/{os.getuid()}"
+            uid_domain = f"gui/{getattr(os, 'getuid', lambda: 0)()}"
             try:
                 subprocess.run(
                     ["launchctl", "bootout", uid_domain, str(plist_path)],
@@ -761,7 +761,7 @@ def cmd_schedule_updates(args: argparse.Namespace) -> int:
         elif action == "disable":
             removed = False
             if plist_path.exists() or plist_path.is_symlink():
-                uid_domain = f"gui/{os.getuid()}"
+                uid_domain = f"gui/{getattr(os, 'getuid', lambda: 0)()}"
                 try:
                     bootout_res = subprocess.run(
                         ["launchctl", "bootout", uid_domain, str(plist_path)],

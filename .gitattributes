@@ -1,0 +1,4 @@
+# Enforce consistent line endings across macOS, Linux, and Windows checkouts.
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
